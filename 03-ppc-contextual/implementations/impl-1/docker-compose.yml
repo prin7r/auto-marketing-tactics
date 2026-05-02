@@ -1,0 +1,209 @@
+version: "3.8"
+
+# PPC Dual-Stack (Yandex+Google) Automation Stack
+# Blueprint: Variant 2 — Dual-Stack Yandex+Google RU+СНГ
+# Production: deploy n8n + postgres + redis on single VPS (Hetzner CX21 ~$10/month)
+# Grafana: run locally or on same VPS for dashboards
+
+services:
+  # ─── n8n Workflow Engine ───────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:1.40.0
+    container_name: ppc-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_BASIC_AUTH_ACTIVE=${N8N_BASIC_AUTH_ACTIVE:-true}
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=Europe/Moscow
+      - TZ=Europe/Moscow
+      # Database (use postgres for production — not SQLite)
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-ppcdb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-postgres}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      # Queue mode via Redis for reliability
+      - EXECUTIONS_MODE=queue
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+      # API Keys passed to Code nodes
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # Google Ads
+      - GOOGLE_ADS_DEVELOPER_TOKEN=${GOOGLE_ADS_DEVELOPER_TOKEN}
+      - GOOGLE_ADS_CLIENT_ID=${GOOGLE_ADS_CLIENT_ID}
+      - GOOGLE_ADS_CLIENT_SECRET=${GOOGLE_ADS_CLIENT_SECRET}
+      - GOOGLE_ADS_REFRESH_TOKEN=${GOOGLE_ADS_REFRESH_TOKEN}
+      - GOOGLE_ADS_CUSTOMER_ID=${GOOGLE_ADS_CUSTOMER_ID}
+      - GOOGLE_ADS_LOGIN_CUSTOMER_ID=${GOOGLE_ADS_LOGIN_CUSTOMER_ID}
+      # Яндекс.Директ
+      - YANDEX_DIRECT_TOKEN=${YANDEX_DIRECT_TOKEN}
+      - YANDEX_DIRECT_LOGIN=${YANDEX_DIRECT_LOGIN}
+      - YANDEX_DIRECT_CLIENT_ID=${YANDEX_DIRECT_CLIENT_ID}
+      - YANDEX_DIRECT_CLIENT_SECRET=${YANDEX_DIRECT_CLIENT_SECRET}
+      - YANDEX_DIRECT_REFRESH_TOKEN=${YANDEX_DIRECT_REFRESH_TOKEN}
+      # eLama
+      - ELAMA_API_TOKEN=${ELAMA_API_TOKEN}
+      # Marilyn (optional)
+      - MARILYN_API_TOKEN=${MARILYN_API_TOKEN}
+      # GA4
+      - GA4_PROPERTY_ID=${GA4_PROPERTY_ID}
+      - GA4_SERVICE_ACCOUNT_KEY=${GA4_SERVICE_ACCOUNT_KEY}
+      # Google Merchant Center
+      - MERCHANT_CENTER_ID=${MERCHANT_CENTER_ID}
+      - MC_SERVICE_ACCOUNT_KEY=${MC_SERVICE_ACCOUNT_KEY}
+      # Notifications
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      # App config
+      - PG_CONNECTION_STRING=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ppcdb}
+      - CATALOG_WEBHOOK_SECRET=${CATALOG_WEBHOOK_SECRET}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./ai-scripts:/app/ai-scripts:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - ppc-net
+
+  # ─── n8n Worker (queue processor) ─────────────────────────────────────────
+  n8n-worker:
+    image: n8nio/n8n:1.40.0
+    container_name: ppc-n8n-worker
+    restart: unless-stopped
+    command: worker
+    environment:
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-ppcdb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-postgres}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      - EXECUTIONS_MODE=queue
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+      - GENERIC_TIMEZONE=Europe/Moscow
+      # Pass all API keys to worker too
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - GOOGLE_ADS_DEVELOPER_TOKEN=${GOOGLE_ADS_DEVELOPER_TOKEN}
+      - GOOGLE_ADS_CLIENT_ID=${GOOGLE_ADS_CLIENT_ID}
+      - GOOGLE_ADS_CLIENT_SECRET=${GOOGLE_ADS_CLIENT_SECRET}
+      - GOOGLE_ADS_REFRESH_TOKEN=${GOOGLE_ADS_REFRESH_TOKEN}
+      - GOOGLE_ADS_CUSTOMER_ID=${GOOGLE_ADS_CUSTOMER_ID}
+      - GOOGLE_ADS_LOGIN_CUSTOMER_ID=${GOOGLE_ADS_LOGIN_CUSTOMER_ID}
+      - YANDEX_DIRECT_TOKEN=${YANDEX_DIRECT_TOKEN}
+      - YANDEX_DIRECT_LOGIN=${YANDEX_DIRECT_LOGIN}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - PG_CONNECTION_STRING=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ppcdb}
+    depends_on:
+      - n8n
+      - redis
+    networks:
+      - ppc-net
+
+  # ─── PostgreSQL ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: ppc-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-ppcdb}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/002-views.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ppc-net
+
+  # ─── Redis (queue backend for n8n) ────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: ppc-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ppc-net
+
+  # ─── Grafana (PPC dashboards) ──────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: ppc-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+      - GF_INSTALL_PLUGINS=grafana-clock-panel,grafana-piechart-panel
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      # Pre-configure postgres data source
+      - GF_DATABASE_TYPE=postgres
+      - GF_DATABASE_HOST=postgres:5432
+      - GF_DATABASE_NAME=${POSTGRES_DB:-ppcdb}
+      - GF_DATABASE_USER=${POSTGRES_USER:-postgres}
+      - GF_DATABASE_PASSWORD=${POSTGRES_PASSWORD}
+      - GF_DATABASE_SSL_MODE=disable
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - postgres
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - ppc-net
+
+volumes:
+  n8n_data:
+  postgres_data:
+  redis_data:
+  grafana_data:
+
+networks:
+  ppc-net:
+    driver: bridge

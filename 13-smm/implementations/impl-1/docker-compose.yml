@@ -1,0 +1,218 @@
+version: "3.8"
+
+# SMM AI Content Factory — Local development + production stack
+# Production: Hetzner CX21 (€9/mo) for n8n + Postgres + Redis
+# Playwright: runs locally for VK Маркет scraping (no full API)
+# Grafana: optional monitoring layer
+
+services:
+  # ─── n8n Workflow Engine ───────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: smm-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_BASIC_AUTH_ACTIVE=${N8N_BASIC_AUTH_ACTIVE:-true}
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      # Timezone — Moscow for RU scheduling
+      - GENERIC_TIMEZONE=Europe/Moscow
+      - TZ=Europe/Moscow
+      # --- Anthropic ---
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # --- Ayrshare (universal social publishing) ---
+      - AYRSHARE_API_KEY=${AYRSHARE_API_KEY}
+      - AYRSHARE_REGION=${AYRSHARE_REGION:-eu}
+      # --- Meta Graph (non-RF only) ---
+      - META_ACCESS_TOKEN=${META_ACCESS_TOKEN}
+      - META_PAGE_ID=${META_PAGE_ID}
+      - META_INSTAGRAM_ACCOUNT_ID=${META_INSTAGRAM_ACCOUNT_ID}
+      - META_CATALOG_ID=${META_CATALOG_ID}
+      - MARKET_MODE=${MARKET_MODE:-dual}
+      # --- TikTok Business ---
+      - TIKTOK_ACCESS_TOKEN=${TIKTOK_ACCESS_TOKEN}
+      - TIKTOK_ADVERTISER_ID=${TIKTOK_ADVERTISER_ID}
+      - TIKTOK_SHOP_ID=${TIKTOK_SHOP_ID}
+      - TIKTOK_SHOP_ENABLED=${TIKTOK_SHOP_ENABLED:-false}
+      # --- VK API ---
+      - VK_ACCESS_TOKEN=${VK_ACCESS_TOKEN}
+      - VK_GROUP_ID=${VK_GROUP_ID}
+      - VK_MARKET_OWNER_ID=${VK_MARKET_OWNER_ID}
+      - VK_ADS_TOKEN=${VK_ADS_TOKEN}
+      - VK_ADS_CLIENT_ID=${VK_ADS_CLIENT_ID}
+      - VK_RATE_LIMIT_RPS=${VK_RATE_LIMIT_RPS:-3}
+      # --- Telegram ---
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHANNEL_ID=${TELEGRAM_CHANNEL_ID}
+      - TELEGRAM_ALERT_CHAT_ID=${TELEGRAM_ALERT_CHAT_ID}
+      # --- LinkedIn ---
+      - LINKEDIN_ACCESS_TOKEN=${LINKEDIN_ACCESS_TOKEN}
+      - LINKEDIN_ORGANIZATION_ID=${LINKEDIN_ORGANIZATION_ID}
+      # --- Pinterest ---
+      - PINTEREST_ACCESS_TOKEN=${PINTEREST_ACCESS_TOKEN}
+      - PINTEREST_BOARD_ID=${PINTEREST_BOARD_ID}
+      # --- WhatsApp Business ---
+      - WHATSAPP_BUSINESS_TOKEN=${WHATSAPP_BUSINESS_TOKEN}
+      - WHATSAPP_PHONE_NUMBER_ID=${WHATSAPP_PHONE_NUMBER_ID}
+      - WHATSAPP_CATALOG_ID=${WHATSAPP_CATALOG_ID}
+      # --- Shopify ---
+      - SHOPIFY_STORE_URL=${SHOPIFY_STORE_URL}
+      - SHOPIFY_ACCESS_TOKEN=${SHOPIFY_ACCESS_TOKEN}
+      - SHOPIFY_WEBHOOK_SECRET=${SHOPIFY_WEBHOOK_SECRET}
+      # --- Brand24 (social listening) ---
+      - BRAND24_API_TOKEN=${BRAND24_API_TOKEN}
+      - BRAND24_PROJECT_ID=${BRAND24_PROJECT_ID}
+      # --- HypeAuditor (influencer vetting) ---
+      - HYPEAUDITOR_API_KEY=${HYPEAUDITOR_API_KEY}
+      # --- LiveDune RU (VK + Telegram analytics) ---
+      - LIVEDUNE_API_KEY=${LIVEDUNE_API_KEY}
+      # --- ОРД / ERID ---
+      - ORD_OPERATOR=${ORD_OPERATOR:-vk}
+      - ORD_VK_TOKEN=${ORD_VK_TOKEN}
+      - ORD_MTS_TOKEN=${ORD_MTS_TOKEN}
+      - ADVERTISER_INN=${ADVERTISER_INN}
+      # --- Postgres ---
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=smmdb
+      - DB_USER=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD}
+      # --- Redis ---
+      - REDIS_URL=redis://redis:6379
+      # --- Playwright bridge ---
+      - PLAYWRIGHT_WS_URL=ws://playwright:3000
+      # --- Company ---
+      - BRAND_NAME=${BRAND_NAME}
+      - BRAND_WEBSITE=${BRAND_WEBSITE}
+      - BRAND_HANDLE_RU=${BRAND_HANDLE_RU}
+      - BRAND_HANDLE_GLOBAL=${BRAND_HANDLE_GLOBAL}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - smm-net
+
+  # ─── PostgreSQL 16 ─────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: smm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: smmdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/002-views.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - smm-net
+
+  # ─── Redis 7 (rate-limit + job queues) ────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: smm-redis
+    restart: unless-stopped
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - smm-net
+
+  # ─── Playwright / Chrome (VK Маркет + TikTok Creator tools without full API) ─
+  playwright:
+    image: mcr.microsoft.com/playwright:v1.44.0-jammy
+    container_name: smm-playwright
+    restart: unless-stopped
+    command: npx playwright run-server --port 3000 --host 0.0.0.0
+    environment:
+      - PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+    ports:
+      - "3000:3000"
+    shm_size: "2gb"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/ || exit 0"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - smm-net
+
+  # ─── Grafana (SMM KPI dashboards) ─────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: smm-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_INSTALL_PLUGINS=grafana-clock-panel,marcusolsson-csv-datasource
+      # Postgres datasource for SMM views
+      - GRAFANA_POSTGRES_DS_URL=postgres://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/smmdb
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - postgres
+    networks:
+      - smm-net
+
+  # ─── pgAdmin (optional dev tool — profile: tools) ─────────────────────────
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: smm-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@local.dev
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    networks:
+      - smm-net
+    profiles:
+      - tools
+
+volumes:
+  n8n_data:
+  postgres_data:
+  redis_data:
+  grafana_data:
+
+networks:
+  smm-net:
+    driver: bridge

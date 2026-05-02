@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.5"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0891b2"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- INPUT: cat01 + all channels -->
+  <rect x="30" y="100" width="180" height="90" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="30" y="100" width="180" height="26" rx="10" fill="#475569"/>
+  <rect x="30" y="118" width="180" height="8" fill="#475569"/>
+  <text x="48" y="116" fill="#ffffff" font-size="10" font-weight="700">cat01 + All Channels</text>
+  <text x="48" y="142" fill="#334155" font-size="9.5">events · insights · clicks</text>
+  <text x="48" y="156" fill="#475569" font-size="9.5">CRM writes · campaign data</text>
+  <text x="48" y="170" fill="#475569" font-size="9.5">src: 11-crm-orchestration-bi/src/</text>
+
+  <!-- Arrow to Snowflake -->
+  <line x1="210" y1="145" x2="250" y2="145" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- SNOWFLAKE — 3 layer stack -->
+  <rect x="270" y="90" width="340" height="200" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <rect x="270" y="90" width="340" height="26" rx="10" fill="#7c3aed"/>
+  <rect x="270" y="108" width="340" height="8" fill="#7c3aed"/>
+  <text x="288" y="106" fill="#ffffff" font-size="10" font-weight="700">Snowflake Warehouse (raw → staging → mart)</text>
+
+  <!-- RAW layer -->
+  <rect x="288" y="126" width="304" height="44" rx="6" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+  <rect x="288" y="126" width="304" height="20" rx="6" fill="#7c3aed"/>
+  <rect x="288" y="140" width="304" height="6" fill="#7c3aed"/>
+  <text x="302" y="139" fill="#ffffff" font-size="9" font-weight="700">RAW</text>
+  <text x="302" y="160" fill="#7c3aed" font-size="9.5" font-weight="600">Ingest all channels — minimal transforms</text>
+
+  <!-- Arrow RAW → STAGING -->
+  <line x1="440" y1="170" x2="440" y2="180" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="448" y="176" fill="#64748b" font-size="9">dbt</text>
+
+  <!-- STAGING layer -->
+  <rect x="288" y="184" width="304" height="44" rx="6" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+  <rect x="288" y="184" width="304" height="20" rx="6" fill="#0891b2"/>
+  <rect x="288" y="198" width="304" height="6" fill="#0891b2"/>
+  <text x="302" y="197" fill="#ffffff" font-size="9" font-weight="700">STAGING</text>
+  <text x="302" y="218" fill="#0891b2" font-size="9.5" font-weight="600">Cleansed + typed — deduped, nulls handled</text>
+
+  <!-- Arrow STAGING → MART -->
+  <line x1="440" y1="228" x2="440" y2="238" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="448" y="234" fill="#64748b" font-size="9">dbt</text>
+
+  <!-- MART layer -->
+  <rect x="288" y="242" width="304" height="44" rx="6" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+  <rect x="288" y="242" width="304" height="20" rx="6" fill="#059669"/>
+  <rect x="288" y="256" width="304" height="6" fill="#059669"/>
+  <text x="302" y="255" fill="#ffffff" font-size="9" font-weight="700">MART</text>
+  <text x="302" y="276" fill="#059669" font-size="9.5" font-weight="600">Business entities — ready for BI</text>
+
+  <text x="288" y="298" fill="#64748b" font-size="9">Ingest: Snowpipe/Fivetran · dbt: incremental materializations · Tests: not null · uniqueness · referential integrity</text>
+
+  <!-- Arrows: MART → dbt → Hightouch / CRM / churn -->
+  <!--MART to dbt orchestrator node -->
+  <line x1="440" y1="290" x2="440" y2="318" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <rect x="340" y="326" width="200" height="70" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="360" y="346" fill="#0f172a" font-size="10" font-weight="700">dbt Orchestrator</text>
+  <text x="360" y="362" fill="#475569" font-size="9.5">raw → staging → mart</text>
+  <text x="360" y="376" fill="#475569" font-size="9.5">impl-2/dbt/ project</text>
+  <text x="360" y="390" fill="#64748b" font-size="9">Incremental materializations</text>
+
+  <!-- Arrow: dbt → Hightouch -->
+  <line x1="540" y1="326" x2="610" y2="326" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-cyan)"/>
+  <line x1="610" y1="326" x2="610" y2="365" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-cyan)"/>
+
+  <!-- Hightouch Reverse ETL -->
+  <rect x="500" y="375" width="220" height="100" rx="10" fill="#e0f2fe" stroke="#0891b2" stroke-width="1.5"/>
+  <rect x="500" y="375" width="220" height="26" rx="10" fill="#0891b2"/>
+  <rect x="500" y="393" width="220" height="8" fill="#0891b2"/>
+  <text x="518" y="391" fill="#ffffff" font-size="10" font-weight="700">Hightouch Reverse ETL</text>
+  <text x="518" y="415" fill="#334155" font-size="9.5" font-weight="600">Snowflake mart → CRM segments</text>
+  <text x="518" y="431" fill="#475569" font-size="9.5">ICP tier · intent scores</text>
+  <text x="518" y="445" fill="#475569" font-size="9.5">hourly / daily configurable</text>
+  <text x="518" y="459" fill="#64748b" font-size="9">src: workers/hightouch-sync.worker.ts</text>
+
+  <!-- CRM dual-write -->
+  <line x1="440" y1="361" x2="290" y2="361" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <line x1="290" y1="361" x2="290" y2="395" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <rect x="210" y="405" width="160" height="100" rx="10" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <rect x="210" y="405" width="160" height="26" rx="10" fill="#059669"/>
+  <rect x="210" y="423" width="160" height="8" fill="#059669"/>
+  <text x="228" y="421" fill="#ffffff" font-size="10" font-weight="700">CRM Dual-Write</text>
+  <text x="228" y="445" fill="#475569" font-size="9">HubSpot — global / international</text>
+  <text x="228" y="459" fill="#475569" font-size="9">amoCRM — RU/CIS sales teams</text>
+  <text x="228" y="473" fill="#475569" font-size="9">Bitrix24 — RU retail segments</text>
+  <text x="228" y="487" fill="#64748b" font-size="9">src: crm-sync.service.ts</text>
+
+  <!-- Churn Predictor path -->
+  <line x1="720" y1="361" x2="880" y2="361" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-violet)"/>
+  <line x1="880" y1="361" x2="880" y2="395" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-violet)"/>
+  <rect x="770" y="405" width="220" height="110" rx="10" fill="#fef2f2" stroke="#e11d48" stroke-width="1.5"/>
+  <rect x="770" y="405" width="220" height="26" rx="10" fill="#e11d48"/>
+  <rect x="770" y="423" width="220" height="8" fill="#e11d48"/>
+  <text x="788" y="421" fill="#ffffff" font-size="10" font-weight="700">Churn Predictor</text>
+  <text x="788" y="445" fill="#334155" font-size="9.5" font-weight="600">cat11 ANALYTICS.CHURN_SCORES</text>
+  <text x="788" y="461" fill="#475569" font-size="9.5">ML probability per account</text>
+  <text x="788" y="475" fill="#e11d48" font-size="9.5">→ cat16 ABM personalization</text>
+  <text x="788" y="489" fill="#475569" font-size="9.5">DDM masking: Azure Russia Central</text>
+  <text x="788" y="503" fill="#64748b" font-size="9">src: services/churn-predictor.service.ts</text>
+
+  <!-- Metabase BI -->
+  <line x1="880" y1="515" x2="880" y2="540" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <rect x="770" y="548" width="220" height="40" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="788" y="566" fill="#0f172a" font-size="10" font-weight="700">Metabase BI Dashboards</text>
+  <text x="788" y="580" fill="#475569" font-size="9">pipeline health · attribution · churn cohort</text>
+
+  <!-- Legend -->
+  <g font-size="9.5" fill="#475569">
+    <circle cx="30" cy="560" r="5" fill="#7c3aed"/><text x="44" y="564">Snowflake RAW / STAGING / MART</text>
+    <circle cx="230" cy="560" r="5" fill="#0891b2"/><text x="244" y="564">Hightouch Reverse ETL</text>
+    <circle cx="400" cy="560" r="5" fill="#059669"/><text x="414" y="564">HubSpot · amoCRM · Bitrix24</text>
+    <circle cx="560" cy="560" r="5" fill="#e11d48"/><text x="574" y="564">churn predictor → cat16 ABM</text>
+    <circle cx="720" cy="560" r="5" fill="#d97706"/><text x="734" y="564">DDM masking (ФЗ-152)</text>
+    <circle cx="860" cy="560" r="5" fill="#475569"/><text x="874" y="564">Metabase BI dashboards</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="550" y="598" fill="#64748b" font-size="10.5" text-anchor="middle">Snowflake warehouse-first: cat01+all channels → RAW → STAGING → MART → dbt → Hightouch → 3 CRM · churn predictor → cat16 ABM</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: 023 · next: 025 · standalone</text>
+</svg>

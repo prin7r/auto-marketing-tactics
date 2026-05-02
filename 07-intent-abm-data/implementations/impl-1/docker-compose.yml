@@ -1,0 +1,171 @@
+version: "3.8"
+
+# Intent ABM Pipeline — Local development stack
+# Production: run on Hetzner CX31 (2 vCPU / 8 GB RAM)
+# Metabase & Redis can be disabled in production if using external BI
+
+services:
+  # ─── n8n Workflow Engine ───────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: abm-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_BASIC_AUTH_ACTIVE=${N8N_BASIC_AUTH_ACTIVE:-true}
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=UTC
+      - TZ=UTC
+      # Queue mode via Redis (optional — enable for production load)
+      - EXECUTIONS_MODE=${EXECUTIONS_MODE:-regular}
+      - QUEUE_BULL_REDIS_HOST=${REDIS_HOST:-redis}
+      - QUEUE_BULL_REDIS_PORT=6379
+      # Pass all API keys to Code nodes
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - COGNISM_API_KEY=${COGNISM_API_KEY}
+      - APOLLO_API_KEY=${APOLLO_API_KEY}
+      - SIXSENSE_API_KEY=${SIXSENSE_API_KEY}
+      - BOMBORA_API_KEY=${BOMBORA_API_KEY}
+      - CLEARBIT_API_KEY=${CLEARBIT_API_KEY}
+      - LEADFEEDER_API_KEY=${LEADFEEDER_API_KEY}
+      - HUBSPOT_ACCESS_TOKEN=${HUBSPOT_ACCESS_TOKEN}
+      - SALESFORCE_CLIENT_ID=${SALESFORCE_CLIENT_ID}
+      - SALESFORCE_CLIENT_SECRET=${SALESFORCE_CLIENT_SECRET}
+      - SALESFORCE_INSTANCE_URL=${SALESFORCE_INSTANCE_URL}
+      - OUTREACH_API_KEY=${OUTREACH_API_KEY}
+      - SENDOSO_API_KEY=${SENDOSO_API_KEY}
+      - LINKEDIN_CLIENT_ID=${LINKEDIN_CLIENT_ID}
+      - LINKEDIN_CLIENT_SECRET=${LINKEDIN_CLIENT_SECRET}
+      - LINKEDIN_ACCESS_TOKEN=${LINKEDIN_ACCESS_TOKEN}
+      - LINKEDIN_AD_ACCOUNT_ID=${LINKEDIN_AD_ACCOUNT_ID}
+      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+      - SLACK_SALES_CHANNEL_ID=${SLACK_SALES_CHANNEL_ID}
+      - SLACK_ABM_CHANNEL_ID=${SLACK_ABM_CHANNEL_ID}
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/abmdb
+      - INTENT_SURGE_THRESHOLD=${INTENT_SURGE_THRESHOLD:-60}
+      - HOT_SCORE_THRESHOLD=${HOT_SCORE_THRESHOLD:-70}
+      - WARM_SCORE_THRESHOLD=${WARM_SCORE_THRESHOLD:-40}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - abm-net
+
+  # ─── PostgreSQL ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: abm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: abmdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/002-views.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d abmdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - abm-net
+
+  # ─── Redis (n8n queue mode + rate-limit buckets) ───────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: abm-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - abm-net
+
+  # ─── Metabase (BI + Dashboards) ────────────────────────────────────────────
+  metabase:
+    image: metabase/metabase:latest
+    container_name: abm-metabase
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_DBNAME: metabase
+      MB_DB_PORT: 5432
+      MB_DB_USER: postgres
+      MB_DB_PASS: ${POSTGRES_PASSWORD:-postgres}
+      MB_DB_HOST: postgres
+      MB_SITE_URL: ${METABASE_SITE_URL:-http://localhost:3000}
+      JAVA_OPTS: "-Xmx1g"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 60s
+    networks:
+      - abm-net
+    profiles:
+      - bi
+
+  # ─── Grafana (alternative BI — lightweight) ───────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    container_name: abm-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_INSTALL_PLUGINS: grafana-postgresql-datasource
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - abm-net
+    profiles:
+      - bi
+
+volumes:
+  n8n_data:
+  postgres_data:
+  redis_data:
+  grafana_data:
+
+networks:
+  abm-net:
+    driver: bridge

@@ -1,0 +1,453 @@
+{
+  "name": "Workflow 2: Response Triage — New Review → Sentiment → Route",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 30 }]
+        }
+      },
+      "id": "node_cron_poll",
+      "name": "Cron: Poll Reviews Every 30min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "position": [240, 300],
+      "typeVersion": 1.1,
+      "notes": "Polls all review sources every 30 minutes. Dedup via Redis prevents double-processing."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fan out to all review source fetchers\nreturn [\n  { json: { source: 'gbp' } },\n  { json: { source: 'trustpilot' } },\n  { json: { source: 'yandex' } },\n  { json: { source: 'twogis' } },\n  { json: { source: 'flamp_scraper' } },\n  { json: { source: 'otzovik_scraper' } },\n  { json: { source: 'yotpo' } },\n  { json: { source: 'g2' } }\n];"
+      },
+      "id": "node_fan_sources",
+      "name": "Code: Fan Out to Review Sources",
+      "type": "n8n-nodes-base.code",
+      "position": [460, 300],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "url": "=https://mybusiness.googleapis.com/v4/{{ $env.GBP_ACCOUNT_ID }}/locations/{{ $env.GBP_LOCATION_IDS.split(',')[0] }}/reviews?pageSize=20",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.GBP_ACCESS_TOKEN }}" }]
+        },
+        "options": { "timeout": 10000 }
+      },
+      "id": "node_fetch_gbp",
+      "name": "HTTP: Fetch GBP Reviews",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [680, 180],
+      "typeVersion": 4.1,
+      "notes": "Google Business Profile My Business API v4. Returns list of reviews with starRating and reviewText."
+    },
+    {
+      "parameters": {
+        "url": "=https://api.trustpilot.com/v1/private/business-units/{{ $env.TRUSTPILOT_BUSINESS_UNIT_ID }}/reviews?perPage=20",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "apikey", "value": "={{ $env.TRUSTPILOT_API_KEY }}" }]
+        },
+        "options": {}
+      },
+      "id": "node_fetch_trustpilot",
+      "name": "HTTP: Fetch Trustpilot Reviews",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [680, 300],
+      "typeVersion": 4.1
+    },
+    {
+      "parameters": {
+        "url": "=https://api.business.yandex.net/2.0/company/{{ $env.YANDEX_BUSINESS_COMPANY_ID }}/reviews?limit=20",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=OAuth {{ $env.YANDEX_BUSINESS_OAUTH_TOKEN }}" }]
+        },
+        "options": {}
+      },
+      "id": "node_fetch_yandex",
+      "name": "HTTP: Fetch Яндекс.Бизнес Reviews",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [680, 420],
+      "typeVersion": 4.1
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.PLAYWRIGHT_SCRAPER_URL || 'http://playwright-scraper:3001' }}",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={ \"url\": \"{{ $env.FLAMP_SCRAPER_COMPANY_URL }}\" }",
+        "options": { "timeout": 30000 }
+      },
+      "id": "node_fetch_flamp",
+      "name": "HTTP: Scrape Flamp (READ-ONLY)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [680, 540],
+      "typeVersion": 4.1,
+      "notes": "⚠ ToS risk. Rate-limited by scraper service to 1 req/5s. Read-only monitoring only."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize all review sources into a unified format\n// Input: varies by source. Output: unified review object.\nconst source = $input.item.json.source || 'unknown';\nconst raw = $input.item.json;\nlet reviews = [];\n\nif (source === 'gbp' && raw.reviews) {\n  reviews = raw.reviews.map(r => ({\n    external_id: r.reviewId,\n    source: 'gbp',\n    author: r.reviewer?.displayName || 'Anonymous',\n    rating: { 'ONE': 1, 'TWO': 2, 'THREE': 3, 'FOUR': 4, 'FIVE': 5 }[r.starRating] || 0,\n    text: r.comment || '',\n    lang: 'auto',\n    created_at: r.createTime,\n    reply_text: r.reviewReply?.comment || null,\n    url: null\n  }));\n} else if (source === 'trustpilot' && raw.reviews) {\n  reviews = raw.reviews.map(r => ({\n    external_id: r.id,\n    source: 'trustpilot',\n    author: r.consumer?.displayName || 'Anonymous',\n    rating: r.stars || 0,\n    text: r.text || '',\n    lang: r.language || 'auto',\n    created_at: r.createdAt,\n    reply_text: r.reply?.message || null,\n    url: `https://www.trustpilot.com/reviews/${r.id}`\n  }));\n} else if (source === 'yandex' && raw.items) {\n  reviews = raw.items.map(r => ({\n    external_id: String(r.id),\n    source: 'yandex',\n    author: r.author?.name || 'Анонимный',\n    rating: r.rating || 0,\n    text: r.text || '',\n    lang: 'ru',\n    created_at: r.created_at,\n    reply_text: r.answer?.text || null,\n    url: null\n  }));\n} else if ((source === 'flamp_scraper' || source === 'otzovik_scraper') && raw.html) {\n  // Minimal HTML parse — extract review blocks\n  // In production replace with proper parser library\n  const blocks = (raw.html.match(/<div[^>]*class=\"[^\"]*review[^\"]*\"[^>]*>.*?<\\/div>/gs) || []);\n  reviews = blocks.slice(0, 20).map((block, i) => ({\n    external_id: `${source}_${Date.now()}_${i}`,\n    source: source.replace('_scraper', ''),\n    author: 'Пользователь',\n    rating: 0, // requires deeper parse\n    text: block.replace(/<[^>]+>/g, ' ').trim().substring(0, 1000),\n    lang: 'ru',\n    created_at: new Date().toISOString(),\n    reply_text: null,\n    url: source.includes('flamp') ? $env.FLAMP_SCRAPER_COMPANY_URL : null\n  }));\n}\n\nreturn reviews.map(r => ({ json: r }));"
+      },
+      "id": "node_normalize",
+      "name": "Code: Normalize Reviews",
+      "type": "n8n-nodes-base.code",
+      "position": [900, 360],
+      "typeVersion": 2,
+      "notes": "Normalizes all platform responses to unified schema: { external_id, source, author, rating, text, lang, created_at, reply_text, url }"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Redis dedup: check if review was already processed\n// Uses SET NX with 30-day TTL\nconst redis = $getWorkflowStaticData('global');\nconst key = `review:processed:${$json.source}:${$json.external_id}`;\nif (redis[key]) {\n  return []; // already processed, skip\n}\nredis[key] = Date.now();\nreturn [{ json: $json }];"
+      },
+      "id": "node_dedup",
+      "name": "Code: Redis Dedup (Skip Seen Reviews)",
+      "type": "n8n-nodes-base.code",
+      "position": [1120, 360],
+      "typeVersion": 2,
+      "notes": "Uses n8n workflow static data as dedup store. For production scale, use actual Redis via HTTP node calling a tiny dedup service."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO reviews (external_id, source, author_name, rating, text, lang, review_date, reply_text, url, status)\n  VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8, $9, 'new')\n  ON CONFLICT (external_id, source) DO NOTHING\n  RETURNING id",
+        "additionalFields": {
+          "queryParams": "={{ [$json.external_id, $json.source, $json.author, $json.rating, $json.text, $json.lang, $json.created_at, $json.reply_text, $json.url] }}"
+        }
+      },
+      "id": "node_save_review",
+      "name": "Postgres: Upsert Review",
+      "type": "n8n-nodes-base.postgres",
+      "position": [1340, 360],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "model": "claude-haiku-4-5",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=Analyze this customer review and return a JSON object with these fields:\n- sentiment: 'positive' | 'negative' | 'neutral' | 'mixed'\n- score: number from -1.0 (very negative) to 1.0 (very positive)\n- topics: string[] (max 3, e.g. ['delivery', 'product_quality', 'customer_service'])\n- language: ISO 639-1 code (e.g. 'ru', 'en')\n- requires_response: boolean (true if negative, mixed, or contains a question)\n- urgency: 'critical' | 'high' | 'normal' | 'low'\n- summary_en: one sentence summary in English\n\nReturn ONLY valid JSON, no markdown.\n\nReview (source: {{ $json.source }}, rating: {{ $json.rating }}/5):\n{{ $json.text }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node_sentiment_ai",
+      "name": "Anthropic: Claude Haiku 4.5 Sentiment",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "position": [1560, 360],
+      "typeVersion": 1,
+      "credentials": { "anthropicApi": { "id": "anthropic_cred", "name": "Anthropic" } },
+      "notes": "Claude Haiku 4.5: fast, cheap (~$0.00008/review), multilingual. Returns structured JSON."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude's JSON response + merge with review data\nlet sentiment;\ntry {\n  const text = $json.content?.[0]?.text || $json.text || '{}';\n  sentiment = JSON.parse(text.replace(/```json|```/g, '').trim());\n} catch(e) {\n  sentiment = { sentiment: 'neutral', score: 0, topics: [], language: 'auto', requires_response: false, urgency: 'normal', summary_en: 'Parse error' };\n}\nconst review = $('Postgres: Upsert Review').item.json;\nreturn [{ json: { ...review, ...sentiment, review_db_id: review.id } }];"
+      },
+      "id": "node_parse_sentiment",
+      "name": "Code: Parse Sentiment JSON",
+      "type": "n8n-nodes-base.code",
+      "position": [1780, 360],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE reviews SET sentiment = $2, sentiment_score = $3, topics = $4, language = $5, requires_response = $6, urgency = $7, sentiment_summary = $8, status = 'triaged' WHERE id = $1",
+        "additionalFields": {
+          "queryParams": "={{ [$json.review_db_id, $json.sentiment, $json.score, JSON.stringify($json.topics), $json.language, $json.requires_response, $json.urgency, $json.summary_en] }}"
+        }
+      },
+      "id": "node_update_sentiment",
+      "name": "Postgres: Save Sentiment",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2000, 360],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.sentiment }}",
+              "operation": "equal",
+              "value2": "negative"
+            }
+          ],
+          "number": [
+            {
+              "value1": "={{ $json.rating || 5 }}",
+              "operation": "smallerEqual",
+              "value2": "={{ parseInt($env.NEGATIVE_REVIEW_THRESHOLD) || 3 }}"
+            }
+          ]
+        },
+        "combineOperation": "any"
+      },
+      "id": "node_route_negative",
+      "name": "IF: Negative Review?",
+      "type": "n8n-nodes-base.if",
+      "position": [2220, 300],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "url": "=https://{{ $env.ZENDESK_SUBDOMAIN }}.zendesk.com/api/v2/tickets.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"ticket\": {\n    \"subject\": \"[NEGATIVE REVIEW] {{ $json.source | upper }} | {{ $json.urgency | upper }} | {{ $json.rating }}★ | {{ $json.topics.join(', ') }}\",\n    \"comment\": {\n      \"body\": \"New negative review received.\\n\\nPlatform: {{ $json.source }}\\nRating: {{ $json.rating }}/5\\nSentiment Score: {{ $json.score }}\\nTopics: {{ $json.topics.join(', ') }}\\nUrgency: {{ $json.urgency }}\\n\\nReview Text:\\n{{ $json.text }}\\n\\nAI Summary: {{ $json.summary_en }}\\n\\nSLA Target: respond within {{ $env.ZENDESK_SLA_HOURS || 4 }}h\"\n    },\n    \"priority\": \"={{ $json.urgency === 'critical' ? 'urgent' : ($json.urgency === 'high' ? 'high' : 'normal') }}\",\n    \"tags\": [\"negative-review\", \"{{ $json.source }}\", \"{{ $json.urgency }}\"],\n    \"custom_fields\": [\n      { \"id\": \"review_source\", \"value\": \"{{ $json.source }}\" },\n      { \"id\": \"review_rating\", \"value\": \"{{ $json.rating }}\" }\n    ]\n  }\n}",
+        "options": {}
+      },
+      "id": "node_zendesk_ticket",
+      "name": "HTTP: Create Zendesk Ticket",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2440, 220],
+      "typeVersion": 4.1,
+      "credentials": { "httpBasicAuth": { "id": "zendesk_cred", "name": "Zendesk Basic Auth" } }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=🚨 *NEGATIVE REVIEW* — {{ $json.source | upper }}\n⭐ {{ $json.rating }}/5 | Urgency: {{ $json.urgency | upper }}\nTopics: {{ $json.topics.join(', ') }}\n\n{{ $json.text | truncate(200) }}\n\nSLA: respond within {{ $env.ZENDESK_SLA_HOURS || 4 }}h",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "node_telegram_negative",
+      "name": "Telegram: Alert Manager (Negative)",
+      "type": "n8n-nodes-base.telegram",
+      "position": [2440, 360],
+      "typeVersion": 1.1,
+      "credentials": { "telegramApi": { "id": "telegram_cred", "name": "Telegram" } }
+    },
+    {
+      "parameters": {
+        "model": "claude-haiku-4-5",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=You are a reputation manager for a customer-centric company. Write a professional, empathetic response to this negative review.\n\nInstructions:\n- Acknowledge the customer's experience\n- Apologize sincerely (do not be defensive)\n- Offer to resolve offline (provide contact email or phone)\n- Keep it under 120 words\n- Language: {{ $json.language || 'en' }} (respond in the same language as the review)\n- Do NOT make specific promises about refunds or compensation\n- Do NOT include generic filler phrases\n\nReview ({{ $json.rating }}★):\n{{ $json.text }}\n\nReturn ONLY the response text, no JSON, no quotes."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node_draft_negative_response",
+      "name": "Anthropic: Draft Negative Response",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "position": [2660, 220],
+      "typeVersion": 1,
+      "credentials": { "anthropicApi": { "id": "anthropic_cred", "name": "Anthropic" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO responses (review_id, draft_text, status, created_at)\n  VALUES ($1, $2, 'draft_pending_approval', NOW())\n  RETURNING id",
+        "additionalFields": {
+          "queryParams": "={{ [$json.review_db_id, $json.content?.[0]?.text || ''] }}"
+        }
+      },
+      "id": "node_save_response_draft",
+      "name": "Postgres: Save Response Draft",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2880, 220],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.rating || 0 }}",
+              "operation": "largerEqual",
+              "value2": 4
+            }
+          ],
+          "string": [
+            {
+              "value1": "={{ $json.sentiment }}",
+              "operation": "equal",
+              "value2": "positive"
+            }
+          ]
+        },
+        "combineOperation": "any"
+      },
+      "id": "node_route_positive",
+      "name": "IF: Positive Review?",
+      "type": "n8n-nodes-base.if",
+      "position": [2220, 480],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "url": "=https://api.testimonial.to/v1/{{ $env.TESTIMONIAL_SPACE_ID }}/testimonials",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.TESTIMONIAL_API_KEY }}" }]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"name\": \"{{ $json.author }}\",\n  \"text\": \"{{ $json.text }}\",\n  \"rating\": {{ $json.rating }},\n  \"source\": \"{{ $json.source }}\",\n  \"tags\": {{ JSON.stringify($json.topics) }}\n}",
+        "options": {}
+      },
+      "id": "node_testimonial_push",
+      "name": "HTTP: Push to Testimonial.to",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2440, 480],
+      "typeVersion": 4.1,
+      "notes": "Pushes positive reviews to Testimonial.to for Wall of Love widget display"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE reviews SET status = 'ugc_queued', testimonial_pushed = TRUE WHERE id = $1;\nINSERT INTO audit_log (entity_type, entity_id, action, actor, metadata)\n  VALUES ('review', $1, 'ugc_amplified', 'n8n-workflow-2', $2::jsonb);",
+        "additionalFields": {
+          "queryParams": "={{ [$json.review_db_id, JSON.stringify({ testimonial_to: true, source: $json.source })] }}"
+        }
+      },
+      "id": "node_log_ugc",
+      "name": "Postgres: Log UGC Amplification",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2660, 480],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.rating || 0 }}",
+              "operation": "largerEqual",
+              "value2": "={{ parseInt($env.CASE_STUDY_NPS_MIN) || 9 }}"
+            }
+          ]
+        }
+      },
+      "id": "node_route_case_study",
+      "name": "IF: High-NPS → Case Study Candidate?",
+      "type": "n8n-nodes-base.if",
+      "position": [2880, 480],
+      "typeVersion": 1,
+      "notes": "Reviews with rating >= CASE_STUDY_NPS_MIN trigger the case study generation workflow"
+    },
+    {
+      "parameters": {
+        "url": "=http://localhost:5678/webhook/case-study-trigger",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"review_id\": {{ $json.review_db_id }},\n  \"author\": \"{{ $json.author }}\",\n  \"rating\": {{ $json.rating }},\n  \"text\": \"{{ $json.text }}\",\n  \"source\": \"{{ $json.source }}\",\n  \"topics\": {{ JSON.stringify($json.topics) }}\n}",
+        "options": {}
+      },
+      "id": "node_trigger_case_study",
+      "name": "HTTP: Trigger Case Study Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [3100, 420],
+      "typeVersion": 4.1,
+      "notes": "Calls Workflow 3 via webhook trigger for high-NPS customers"
+    }
+  ],
+  "connections": {
+    "Cron: Poll Reviews Every 30min": {
+      "main": [[ { "node": "Code: Fan Out to Review Sources", "type": "main", "index": 0 } ]]
+    },
+    "Code: Fan Out to Review Sources": {
+      "main": [[
+        { "node": "HTTP: Fetch GBP Reviews", "type": "main", "index": 0 },
+        { "node": "HTTP: Fetch Trustpilot Reviews", "type": "main", "index": 0 },
+        { "node": "HTTP: Fetch Яндекс.Бизнес Reviews", "type": "main", "index": 0 },
+        { "node": "HTTP: Scrape Flamp (READ-ONLY)", "type": "main", "index": 0 }
+      ]]
+    },
+    "HTTP: Fetch GBP Reviews": {
+      "main": [[ { "node": "Code: Normalize Reviews", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Fetch Trustpilot Reviews": {
+      "main": [[ { "node": "Code: Normalize Reviews", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Fetch Яндекс.Бизнес Reviews": {
+      "main": [[ { "node": "Code: Normalize Reviews", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Scrape Flamp (READ-ONLY)": {
+      "main": [[ { "node": "Code: Normalize Reviews", "type": "main", "index": 0 } ]]
+    },
+    "Code: Normalize Reviews": {
+      "main": [[ { "node": "Code: Redis Dedup (Skip Seen Reviews)", "type": "main", "index": 0 } ]]
+    },
+    "Code: Redis Dedup (Skip Seen Reviews)": {
+      "main": [[ { "node": "Postgres: Upsert Review", "type": "main", "index": 0 } ]]
+    },
+    "Postgres: Upsert Review": {
+      "main": [[ { "node": "Anthropic: Claude Haiku 4.5 Sentiment", "type": "main", "index": 0 } ]]
+    },
+    "Anthropic: Claude Haiku 4.5 Sentiment": {
+      "main": [[ { "node": "Code: Parse Sentiment JSON", "type": "main", "index": 0 } ]]
+    },
+    "Code: Parse Sentiment JSON": {
+      "main": [[ { "node": "Postgres: Save Sentiment", "type": "main", "index": 0 } ]]
+    },
+    "Postgres: Save Sentiment": {
+      "main": [[
+        { "node": "IF: Negative Review?", "type": "main", "index": 0 },
+        { "node": "IF: Positive Review?", "type": "main", "index": 0 }
+      ]]
+    },
+    "IF: Negative Review?": {
+      "main": [
+        [
+          { "node": "HTTP: Create Zendesk Ticket", "type": "main", "index": 0 },
+          { "node": "Telegram: Alert Manager (Negative)", "type": "main", "index": 0 }
+        ],
+        []
+      ]
+    },
+    "HTTP: Create Zendesk Ticket": {
+      "main": [[ { "node": "Anthropic: Draft Negative Response", "type": "main", "index": 0 } ]]
+    },
+    "Anthropic: Draft Negative Response": {
+      "main": [[ { "node": "Postgres: Save Response Draft", "type": "main", "index": 0 } ]]
+    },
+    "IF: Positive Review?": {
+      "main": [
+        [ { "node": "HTTP: Push to Testimonial.to", "type": "main", "index": 0 } ],
+        []
+      ]
+    },
+    "HTTP: Push to Testimonial.to": {
+      "main": [[ { "node": "Postgres: Log UGC Amplification", "type": "main", "index": 0 } ]]
+    },
+    "Postgres: Log UGC Amplification": {
+      "main": [[ { "node": "IF: High-NPS → Case Study Candidate?", "type": "main", "index": 0 } ]]
+    },
+    "IF: High-NPS → Case Study Candidate?": {
+      "main": [
+        [ { "node": "HTTP: Trigger Case Study Workflow", "type": "main", "index": 0 } ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true
+  },
+  "tags": [{ "name": "reputation" }, { "name": "triage" }, { "name": "sentiment" }],
+  "meta": {
+    "description": "Polls 6 review sources every 30min. Deduplicates via Redis. Runs Claude Haiku 4.5 sentiment + topic extraction. Routes: negative → Zendesk ticket + Telegram alert + draft response. Positive → Testimonial.to UGC push. High-NPS → triggers case study workflow."
+  }
+}

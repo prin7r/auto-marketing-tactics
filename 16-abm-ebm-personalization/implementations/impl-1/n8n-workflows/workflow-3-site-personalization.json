@@ -1,0 +1,239 @@
+{
+  "name": "Personalization — 3. Site Personalization (Visitor → Clearbit → Mutiny → Swap)",
+  "active": true,
+  "id": "site-personalization-wf-003",
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "personalize",
+        "responseMode": "responseNode",
+        "options": { "allowedOrigins": "*" }
+      },
+      "id": "webhook-visitor",
+      "name": "Webhook — Visitor Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "notes": "POST /webhook/personalize — fires on page load from Segment/PostHog JS snippet"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize visitor fingerprint\n// Segment: { anonymousId, context: { ip, userAgent, page } }\n// PostHog: { distinct_id, properties: { $ip, $user_agent, $current_url } }\nconst raw = $input.first().json.body || $input.first().json;\nconst headers = $input.first().json.headers || {};\n\nconst ip = raw.context?.ip ||\n  raw.properties?.$ip ||\n  headers['x-forwarded-for']?.split(',')[0]?.trim() ||\n  headers['x-real-ip'] || '';\n\nconst pageUrl = raw.context?.page?.url ||\n  raw.properties?.$current_url ||\n  raw.page_url || '';\n\nconst anonymousId = raw.anonymousId ||\n  raw.distinct_id ||\n  raw.visitor_id ||\n  `anon_${Date.now()}`;\n\n// Extract domain signals from existing company traits if provided\nconst domainHint = raw.context?.traits?.company ||\n  raw.properties?.company ||\n  '';\n\nreturn [{ json: {\n  anonymous_id: anonymousId,\n  ip: ip,\n  page_url: pageUrl,\n  page_path: (() => { try { return new URL(pageUrl).pathname; } catch { return pageUrl; } })(),\n  user_agent: raw.context?.userAgent || raw.properties?.$user_agent || headers['user-agent'] || '',\n  domain_hint: domainHint,\n  timestamp: raw.timestamp || new Date().toISOString(),\n  session_id: raw.context?.sessionId || raw.session_id || '',\n  source: raw.source || (raw.anonymousId ? 'segment' : 'posthog')\n}}];"
+      },
+      "id": "normalize-visitor",
+      "name": "Normalize Visitor Fingerprint",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Dedup: skip Clearbit call if this IP was recently seen (1h Redis TTL)\n// Uses inline approach — actual Redis check in next node\nconst visitor = $input.first().json;\nconst dedupKey = `reveal:${visitor.ip}`;\nreturn [{ json: { ...visitor, dedup_key: dedupKey } }];"
+      },
+      "id": "prep-dedup-key",
+      "name": "Prepare Dedup Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "key": "={{ $json.dedup_key }}"
+      },
+      "id": "redis-check-cache",
+      "name": "Redis — Check IP Cache",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [900, 300],
+      "continueOnFail": true,
+      "notes": "Returns cached company data if IP was seen within 1h"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.value }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "isEmpty" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-cache-hit",
+      "name": "Cache Miss?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [1120, 300],
+      "notes": "Only call Clearbit on cache miss"
+    },
+    {
+      "parameters": {
+        "url": "={{ `https://reveal.clearbit.com/v0.2/companies/find?ip=${$json.ip}` }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ `Bearer ${$env.CLEARBIT_API_KEY}` }}" }
+          ]
+        },
+        "options": { "timeout": 3000 }
+      },
+      "id": "clearbit-reveal",
+      "name": "Clearbit Reveal — IP → Company",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1340, 300],
+      "continueOnFail": true,
+      "notes": "3s timeout — return empty on miss. RU gap: near-zero coverage for Russian IPs. Use Kontur.Fokus for RU."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract company data from Clearbit Reveal response\n// Gracefully handle 404 / timeout / rate-limit\nconst visitor = $input.first().json;\nconst reveal = $input.all().find(i => i.json?.company?.domain)?.json || {};\n\nconst company = reveal?.company || reveal || {};\nconst domain = company.domain || '';\nconst companyName = company.name || '';\nconst industry = company.category?.industry || company.category?.sector || '';\nconst employees = company.metrics?.employees || 0;\nconst tech = company.tech || [];\n\nreturn [{ json: {\n  ...visitor,\n  revealed_domain: domain,\n  revealed_company: companyName,\n  revealed_industry: industry,\n  revealed_employees: employees,\n  revealed_tech: tech,\n  reveal_success: !!domain\n}}];"
+      },
+      "id": "extract-company",
+      "name": "Extract Company from Reveal",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "={{ $json.dedup_key }}",
+        "value": "={{ JSON.stringify({ domain: $json.revealed_domain, company: $json.revealed_company }) }}",
+        "keyType": "automatic",
+        "expire": true,
+        "ttl": 3600
+      },
+      "id": "redis-cache-company",
+      "name": "Redis — Cache Company (1h TTL)",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [1780, 300],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT ta.id, ta.domain, ta.company_name, ta.abm_tier, ta.icp_score,\n  p.id AS personalization_id, p.segment_name, p.content_rules,\n  p.active, p.priority\nFROM target_accounts ta\nLEFT JOIN personalizations p ON p.account_domain = ta.domain AND p.active = true\nWHERE ta.domain = $1 OR ta.domain = $2\nORDER BY p.priority ASC\nLIMIT 5",
+        "additionalFields": {
+          "queryParams": "={{ [$json.revealed_domain, $json.domain_hint] }}"
+        }
+      },
+      "id": "pg-lookup-account",
+      "name": "Postgres — Lookup Target Account",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [2000, 300],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build personalization decision\n// If account found + active rules → serve personalized content\n// Otherwise → serve default experience\nconst visitor = $input.all()[0]?.json || {};\nconst pgRows = $input.all().filter(i => i.json?.domain !== undefined);\n\nconst account = pgRows.find(r => r.json.id) || null;\nconst personalization = pgRows.find(r => r.json.personalization_id) || null;\n\nif (!account?.json?.id) {\n  return [{ json: {\n    ...visitor,\n    personalized: false,\n    serve_default: true,\n    reason: visitor.reveal_success ? 'account_not_in_tal' : 'reveal_miss'\n  }}];\n}\n\nconst acct = account.json;\nconst rules = personalization?.json?.content_rules\n  ? JSON.parse(personalization.json.content_rules)\n  : null;\n\n// Build content swap config\nconst contentSwap = rules ? {\n  hero_headline: rules.hero_headline || null,\n  hero_subheadline: rules.hero_subheadline || null,\n  cta_text: rules.cta_text || null,\n  logo_strip: rules.logo_strip || null,\n  social_proof: rules.social_proof || null,\n  case_study_url: rules.case_study_url || null\n} : null;\n\nreturn [{ json: {\n  ...visitor,\n  personalized: !!contentSwap,\n  serve_default: !contentSwap,\n  account_id: acct.id,\n  account_domain: acct.domain,\n  account_tier: acct.abm_tier,\n  icp_score: acct.icp_score,\n  segment_name: personalization?.json?.segment_name || `tier_${acct.abm_tier}`,\n  content_swap: contentSwap,\n  reason: contentSwap ? 'personalization_active' : 'no_rules_for_account'\n}}];"
+      },
+      "id": "build-personalization",
+      "name": "Build Personalization Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2220, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.personalized }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "filter-personalized",
+      "name": "Filter — Personalized Only",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [2440, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://app.mutinyhq.com/api/v1/segments/={{ $env.MUTINY_WORKSPACE_ID }}/activate",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ `Bearer ${$env.MUTINY_API_KEY}` }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"visitor_id\": \"{{$json.anonymous_id}}\",\n  \"segment\": \"{{$json.segment_name}}\",\n  \"company_domain\": \"{{$json.account_domain}}\",\n  \"traits\": {\n    \"abm_tier\": {{$json.account_tier}},\n    \"icp_score\": {{$json.icp_score}},\n    \"industry\": \"{{$json.revealed_industry}}\"\n  }\n}",
+        "options": { "timeout": 2000 }
+      },
+      "id": "mutiny-activate",
+      "name": "Mutiny — Activate Segment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2660, 200],
+      "continueOnFail": true,
+      "notes": "Triggers Mutiny content swap rules for the matched segment"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO exposures (\n  anonymous_id, session_id, account_id, account_domain,\n  segment_name, account_tier, page_url, page_path,\n  content_swap, personalized, reveal_success, ip_hash, created_at\n) VALUES (\n  $1, $2, $3, $4,\n  $5, $6, $7, $8,\n  $9::jsonb, $10, $11, md5($12), NOW()\n)",
+        "additionalFields": {
+          "queryParams": "={{ [\n  $json.anonymous_id,\n  $json.session_id || '',\n  $json.account_id || null,\n  $json.account_domain || $json.revealed_domain || '',\n  $json.segment_name || 'default',\n  $json.account_tier || 0,\n  $json.page_url,\n  $json.page_path,\n  JSON.stringify($json.content_swap || {}),\n  $json.personalized || false,\n  $json.reveal_success || false,\n  $json.ip\n] }}"
+        }
+      },
+      "id": "pg-log-exposure",
+      "name": "Postgres — Log Exposure",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [2660, 380],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  personalized: $json.personalized || false,\n  segment: $json.segment_name || 'default',\n  content_swap: $json.content_swap || null,\n  account_tier: $json.account_tier || 0,\n  reason: $json.reason\n}) }}"
+      },
+      "id": "webhook-respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2880, 300]
+    }
+  ],
+  "connections": {
+    "Webhook — Visitor Event": { "main": [[{ "node": "Normalize Visitor Fingerprint", "type": "main", "index": 0 }]] },
+    "Normalize Visitor Fingerprint": { "main": [[{ "node": "Prepare Dedup Key", "type": "main", "index": 0 }]] },
+    "Prepare Dedup Key": { "main": [[{ "node": "Redis — Check IP Cache", "type": "main", "index": 0 }]] },
+    "Redis — Check IP Cache": { "main": [[{ "node": "Cache Miss?", "type": "main", "index": 0 }]] },
+    "Cache Miss?": { "main": [[{ "node": "Clearbit Reveal — IP → Company", "type": "main", "index": 0 }]] },
+    "Clearbit Reveal — IP → Company": { "main": [[{ "node": "Extract Company from Reveal", "type": "main", "index": 0 }]] },
+    "Extract Company from Reveal": { "main": [[{ "node": "Redis — Cache Company (1h TTL)", "type": "main", "index": 0 }]] },
+    "Redis — Cache Company (1h TTL)": { "main": [[{ "node": "Postgres — Lookup Target Account", "type": "main", "index": 0 }]] },
+    "Postgres — Lookup Target Account": { "main": [[{ "node": "Build Personalization Decision", "type": "main", "index": 0 }]] },
+    "Build Personalization Decision": { "main": [[{ "node": "Filter — Personalized Only", "type": "main", "index": 0 }]] },
+    "Filter — Personalized Only": {
+      "main": [[
+        { "node": "Mutiny — Activate Segment", "type": "main", "index": 0 },
+        { "node": "Postgres — Log Exposure", "type": "main", "index": 0 }
+      ]]
+    },
+    "Mutiny — Activate Segment": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]] },
+    "Postgres — Log Exposure": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]] }
+  },
+  "pinData": {}
+}

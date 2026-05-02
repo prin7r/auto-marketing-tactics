@@ -1,0 +1,338 @@
+{
+  "name": "WF-3: RU Promo + ERID/ОРД Registration (VK ОРД)",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "launch-promo-ru",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook: Launch RU Promo Campaign",
+      "type": "n8n-nodes-base.webhook",
+      "position": [180, 300],
+      "webhookId": "launch-promo-ru-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-3 Step 1: Parse promo campaign payload\n// Required fields: campaign_name, advertiser_inn, ad_text, channels[]\nconst body = $input.first().json.body || $input.first().json;\n\nconst campaignName     = (body.campaign_name     || '').trim();\nconst advertiserINN    = body.advertiser_inn    || $env.VK_ORD_ADVERTISER_INN;\nconst advertiserName   = body.advertiser_name   || $env.VK_ORD_ADVERTISER_NAME;\nconst adText           = (body.ad_text           || '').trim();\nconst adSubject        = (body.ad_subject        || `${campaignName} — специальное предложение`).trim();\nconst targetSegment    = body.segment            || 'all_active_ru';\nconst channels         = body.channels           || ['email', 'sms', 'whatsapp'];\nconst discountCode     = body.discount_code      || 'PROMO24';\nconst discountPct      = body.discount_pct       || 10;\nconst landingUrl       = body.landing_url        || `https://${$env.APP_DOMAIN || 'yoursite.ru'}/promo`;\n\nif (!campaignName) throw new Error('[WF3_VALIDATE] campaign_name is required');\nif (!adText)       throw new Error('[WF3_VALIDATE] ad_text is required');\nif (!advertiserINN) throw new Error('[WF3_VALIDATE] advertiser_inn is required (Federal Law 38-FZ)');\n\nconst campaignId = 'PROMO-' + Date.now() + '-' + Math.random().toString(36).substr(2,4).toUpperCase();\n\nreturn [{\n  campaign_id: campaignId,\n  campaign_name: campaignName,\n  advertiser_inn: advertiserINN,\n  advertiser_name: advertiserName,\n  ad_text: adText,\n  ad_subject: adSubject,\n  target_segment: targetSegment,\n  channels,\n  discount_code: discountCode,\n  discount_pct: discountPct,\n  landing_url: landingUrl,\n  launched_at: new Date().toISOString(),\n  erid_status: 'pending'\n}];"
+      },
+      "name": "Code: Parse Campaign Payload",
+      "type": "n8n-nodes-base.code",
+      "position": [400, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO erid_tokens (campaign_id, campaign_name, advertiser_inn, advertiser_name, ad_text, channels, status, created_at)\nVALUES ($1, $2, $3, $4, $5, $6, 'pending_registration', NOW())\nRETURNING id",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $json.campaign_id,\n  $json.campaign_name,\n  $json.advertiser_inn,\n  $json.advertiser_name,\n  $json.ad_text,\n  JSON.stringify($json.channels)\n] }}"
+      },
+      "name": "PostgreSQL: Create ERID Record (Pending)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [620, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "url": "https://ord.vk.com/api/v1/creatives",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": { "name": "Authorization", "value": "=Bearer {{ $env.VK_ORD_API_KEY }}" },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"advertiser_inn\": \"{{ $('Code: Parse Campaign Payload').first().json.advertiser_inn }}\",\n  \"advertiser_name\": \"{{ $('Code: Parse Campaign Payload').first().json.advertiser_name }}\",\n  \"creative_name\": \"{{ $('Code: Parse Campaign Payload').first().json.campaign_name }}\",\n  \"creative_type\": \"email_sms\",\n  \"creative_text\": \"{{ $('Code: Parse Campaign Payload').first().json.ad_text }}\",\n  \"campaign_period_start\": \"{{ new Date().toISOString().split('T')[0] }}\",\n  \"campaign_period_end\": \"{{ new Date(Date.now() + 30*24*60*60*1000).toISOString().split('T')[0] }}\",\n  \"external_id\": \"{{ $('Code: Parse Campaign Payload').first().json.campaign_id }}\"\n}"
+      },
+      "name": "VK ОРД API: Register Creative + Get ERID",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [840, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-3 Step 4: Extract ERID token from VK ОРД response\n// VK ОРД returns { erid: \"LdtCK5vPk\", creative_id: \"...\", status: \"approved\" }\nconst ordResponse = $input.first().json;\nconst campaign = $('Code: Parse Campaign Payload').first().json;\n\nlet eridToken = null;\nlet ordCreativeId = null;\n\nif (ordResponse.erid) {\n  eridToken = ordResponse.erid;\n  ordCreativeId = ordResponse.creative_id || ordResponse.id;\n} else if (ordResponse.data && ordResponse.data.erid) {\n  eridToken = ordResponse.data.erid;\n  ordCreativeId = ordResponse.data.creative_id;\n} else {\n  // VK ОРД may return status=pending for async review\n  // Use placeholder with campaign_id for manual follow-up\n  eridToken = `PENDING_${campaign.campaign_id}`;\n  ordCreativeId = null;\n  console.warn('[WF3_ERID] VK ОРД did not return immediate erid — campaign:', campaign.campaign_id);\n}\n\n// Build ERID disclosure strings (required by Federal Law 38-FZ)\n// Format: \"Реклама. ИНН: {INN}. ERID: {TOKEN}\"\nconst eridFooterEmail = `Реклама. ИНН: ${campaign.advertiser_inn}. ERID: ${eridToken}`;\nconst eridSuffix      = ` Рекл. ERID:${eridToken}`; // SMS (space-efficient)\nconst eridCaption     = `Реклама. ERID: ${eridToken}`; // Messenger / TG\n\nreturn [{\n  ...campaign,\n  erid_token: eridToken,\n  ord_creative_id: ordCreativeId,\n  erid_footer_email: eridFooterEmail,\n  erid_suffix_sms: eridSuffix,\n  erid_caption: eridCaption,\n  erid_registered_at: new Date().toISOString()\n}];"
+      },
+      "name": "Code: Extract ERID Token",
+      "type": "n8n-nodes-base.code",
+      "position": [1060, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE erid_tokens SET\n  erid_token = $2,\n  ord_creative_id = $3,\n  status = 'registered',\n  registered_at = NOW()\nWHERE campaign_id = $1\nRETURNING id",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $json.campaign_id,\n  $json.erid_token,\n  $json.ord_creative_id\n] }}"
+      },
+      "name": "PostgreSQL: Store ERID Token",
+      "type": "n8n-nodes-base.postgres",
+      "position": [1280, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT email, phone, telegram_chat_id, wazzup_wa_id, name\nFROM contacts\nWHERE geo_market = 'RU'\n  AND unsubscribed = false\n  AND consent_ru = true\nLIMIT 1000",
+        "additionalFields": {}
+      },
+      "name": "PostgreSQL: Fetch RU Segment",
+      "type": "n8n-nodes-base.postgres",
+      "position": [1500, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "data",
+        "options": { "batchSize": 50, "reset": false }
+      },
+      "name": "Split Into Batches (50 contacts)",
+      "type": "n8n-nodes-base.splitInBatches",
+      "position": [1720, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            { "value1": "={{ $('Code: Parse Campaign Payload').first().json.channels.includes('email') ? 'yes' : 'no' }}", "operation": "equal", "value2": "yes" }
+          ]
+        }
+      },
+      "name": "IF: Send Email Channel?",
+      "type": "n8n-nodes-base.if",
+      "position": [1940, 200]
+    },
+    {
+      "parameters": {
+        "url": "https://api.unisender.com/ru/api/sendEmail",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key",      "value": "={{ $env.UNISENDER_API_KEY }}" },
+            { "name": "format",       "value": "json" },
+            { "name": "email",        "value": "={{ $json.email }}" },
+            { "name": "sender_name",  "value": "={{ $env.APP_NAME_RU }}" },
+            { "name": "sender_email", "value": "={{ $env.UNISENDER_FROM_EMAIL }}" },
+            { "name": "subject",      "value": "={{ $('Code: Extract ERID Token').first().json.ad_subject }}" },
+            { "name": "body",         "value": "=<html><body><h2>{{ $('Code: Extract ERID Token').first().json.ad_subject }}</h2><p>{{ $('Code: Extract ERID Token').first().json.ad_text }}</p><p><strong>Промокод: {{ $('Code: Parse Campaign Payload').first().json.discount_code }}</strong> — скидка {{ $('Code: Parse Campaign Payload').first().json.discount_pct }}%</p><p><a href='{{ $('Code: Parse Campaign Payload').first().json.landing_url }}?erid={{ $('Code: Extract ERID Token').first().json.erid_token }}&utm_source=email&utm_campaign={{ $('Code: Parse Campaign Payload').first().json.campaign_id }}'>Перейти к предложению →</a></p><hr><p style='font-size:11px;color:#888'>{{ $('Code: Extract ERID Token').first().json.erid_footer_email }}</p><p style='font-size:11px;color:#888'><a href='{{ $env.UNSUBSCRIBE_ENDPOINT }}?token={{ $json.unsubscribe_token }}'>Отписаться</a></p></body></html>" },
+            { "name": "list_id",      "value": "={{ $env.UNISENDER_LIST_ID }}" }
+          ]
+        }
+      },
+      "name": "Unisender: Send Promo Email with ERID",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2160, 140]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            { "value1": "={{ $('Code: Parse Campaign Payload').first().json.channels.includes('sms') ? 'yes' : 'no' }}", "operation": "equal", "value2": "yes" }
+          ]
+        }
+      },
+      "name": "IF: Send SMS Channel?",
+      "type": "n8n-nodes-base.if",
+      "position": [1940, 360]
+    },
+    {
+      "parameters": {
+        "url": "https://sms.ru/sms/send",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_id", "value": "={{ $env.SMSRU_API_ID }}" },
+            { "name": "to",     "value": "={{ $json.phone }}" },
+            { "name": "msg",    "value": "={{ `${$json.name ? $json.name + ', ' : ''}скидка ${$('Code: Parse Campaign Payload').first().json.discount_pct}% по коду ${$('Code: Parse Campaign Payload').first().json.discount_code}: ${$('Code: Parse Campaign Payload').first().json.landing_url}${$('Code: Extract ERID Token').first().json.erid_suffix_sms}` }}" },
+            { "name": "from",   "value": "={{ $env.SMSRU_FROM }}" },
+            { "name": "test",   "value": "={{ $env.SMSRU_TEST || '0' }}" },
+            { "name": "json",   "value": "1" }
+          ]
+        }
+      },
+      "name": "SMS.ru: Send Promo SMS with ERID (if phone exists)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2160, 340],
+      "executeOnce": false
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            { "value1": "={{ ($('Code: Parse Campaign Payload').first().json.channels.includes('whatsapp') || $('Code: Parse Campaign Payload').first().json.channels.includes('telegram')) ? 'yes' : 'no' }}", "operation": "equal", "value2": "yes" }
+          ]
+        }
+      },
+      "name": "IF: Send Messenger Channel?",
+      "type": "n8n-nodes-base.if",
+      "position": [1940, 500]
+    },
+    {
+      "parameters": {
+        "url": "https://api.wazzup24.com/v3/message",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": { "name": "Authorization", "value": "=Bearer {{ $env.WAZZUP_API_KEY }}" },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"channelId\": \"{{ $env.WAZZUP_CHANNEL_ID }}\",\n  \"chatType\": \"{{ $json.wazzup_wa_id ? 'whatsapp' : 'telegram' }}\",\n  \"chatId\": \"{{ $json.wazzup_wa_id || $json.telegram_chat_id }}\",\n  \"text\": \"{{ `${$json.name ? '👋 ' + $json.name + ', ' : ''}${$('Code: Extract ERID Token').first().json.ad_text}\\n\\nПромокод: *${$('Code: Parse Campaign Payload').first().json.discount_code}* — скидка ${$('Code: Parse Campaign Payload').first().json.discount_pct}%\\n👉 ${$('Code: Parse Campaign Payload').first().json.landing_url}\\n\\n${$('Code: Extract ERID Token').first().json.erid_caption}` }}\"\n}"
+      },
+      "name": "Wazzup24: Send Promo via WA/TG with ERID",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2160, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO messages (contact_id, campaign_id, channel, direction, status, content, erid_token, sent_at, geo_market)\nSELECT c.id, $2, 'promo_campaign', 'outbound', 'sent',\n       json_build_object('campaign', $2, 'channels', $3),\n       $4, NOW(), 'RU'\nFROM contacts c WHERE c.email = $1\nON CONFLICT DO NOTHING",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $json.email,\n  $('Code: Parse Campaign Payload').first().json.campaign_id,\n  JSON.stringify($('Code: Parse Campaign Payload').first().json.channels),\n  $('Code: Extract ERID Token').first().json.erid_token\n] }}"
+      },
+      "name": "PostgreSQL: Log Message Sent + ERID",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2380, 340],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $('Split Into Batches (50 contacts)').context.noItemsLeft }}", "value2": true }]
+        }
+      },
+      "name": "IF: All Batches Done?",
+      "type": "n8n-nodes-base.if",
+      "position": [2600, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COUNT(*) as total_sent FROM messages WHERE campaign_id = $1",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Parse Campaign Payload').first().json.campaign_id ] }}"
+      },
+      "name": "PostgreSQL: Count Total Sent",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2820, 240],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "url": "https://ord.vk.com/api/v1/statistics",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": { "name": "Authorization", "value": "=Bearer {{ $env.VK_ORD_API_KEY }}" },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"creative_id\": \"{{ $('Code: Extract ERID Token').first().json.ord_creative_id }}\",\n  \"erid\": \"{{ $('Code: Extract ERID Token').first().json.erid_token }}\",\n  \"impressions\": {{ $('PostgreSQL: Count Total Sent').first().json.total_sent || 0 }},\n  \"report_date\": \"{{ new Date().toISOString().split('T')[0] }}\",\n  \"channel_breakdown\": {\n    \"email\": {{ $('Code: Parse Campaign Payload').first().json.channels.includes('email') ? $('PostgreSQL: Count Total Sent').first().json.total_sent : 0 }},\n    \"sms\": 0,\n    \"messenger\": 0\n  }\n}"
+      },
+      "name": "VK ОРД API: Report Impressions",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [3040, 240]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE erid_tokens SET\n  total_sent = $2,\n  impressions_reported = $2,\n  impressions_reported_at = NOW(),\n  status = 'reported'\nWHERE campaign_id = $1\nRETURNING id, campaign_id, erid_token, total_sent, status;\n\nINSERT INTO audit_log (action, entity_type, entity_id, metadata)\nVALUES ('erid_reported', 'campaign', $1, json_build_object('erid_token', $3, 'impressions', $2, 'ord_operator', 'VK ОРД'))",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $('Code: Parse Campaign Payload').first().json.campaign_id,\n  $('PostgreSQL: Count Total Sent').first().json.total_sent || 0,\n  $('Code: Extract ERID Token').first().json.erid_token\n] }}"
+      },
+      "name": "PostgreSQL: Mark ERID Reported to ОРД",
+      "type": "n8n-nodes-base.postgres",
+      "position": [3260, 240],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"launched\",\n  \"campaign_id\": \"{{ $('Code: Parse Campaign Payload').first().json.campaign_id }}\",\n  \"erid_token\": \"{{ $('Code: Extract ERID Token').first().json.erid_token }}\",\n  \"ord_operator\": \"VK ОРД\"\n}"
+      },
+      "name": "Respond: Campaign Launched",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [620, 480]
+    }
+  ],
+  "connections": {
+    "Webhook: Launch RU Promo Campaign": {
+      "main": [[{ "node": "Code: Parse Campaign Payload", "type": "main", "index": 0 }]]
+    },
+    "Code: Parse Campaign Payload": {
+      "main": [[{ "node": "PostgreSQL: Create ERID Record (Pending)", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Create ERID Record (Pending)": {
+      "main": [
+        [{ "node": "VK ОРД API: Register Creative + Get ERID", "type": "main", "index": 0 }],
+        [{ "node": "Respond: Campaign Launched", "type": "main", "index": 0 }]
+      ]
+    },
+    "VK ОРД API: Register Creative + Get ERID": {
+      "main": [[{ "node": "Code: Extract ERID Token", "type": "main", "index": 0 }]]
+    },
+    "Code: Extract ERID Token": {
+      "main": [[{ "node": "PostgreSQL: Store ERID Token", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Store ERID Token": {
+      "main": [[{ "node": "PostgreSQL: Fetch RU Segment", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Fetch RU Segment": {
+      "main": [[{ "node": "Split Into Batches (50 contacts)", "type": "main", "index": 0 }]]
+    },
+    "Split Into Batches (50 contacts)": {
+      "main": [
+        [{ "node": "IF: Send Email Channel?", "type": "main", "index": 0 }],
+        [{ "node": "IF: Send SMS Channel?", "type": "main", "index": 0 }],
+        [{ "node": "IF: Send Messenger Channel?", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF: Send Email Channel?": {
+      "main": [
+        [{ "node": "Unisender: Send Promo Email with ERID", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "IF: Send SMS Channel?": {
+      "main": [
+        [{ "node": "SMS.ru: Send Promo SMS with ERID (if phone exists)", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "IF: Send Messenger Channel?": {
+      "main": [
+        [{ "node": "Wazzup24: Send Promo via WA/TG with ERID", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Unisender: Send Promo Email with ERID":           { "main": [[{ "node": "PostgreSQL: Log Message Sent + ERID", "type": "main", "index": 0 }]] },
+    "SMS.ru: Send Promo SMS with ERID (if phone exists)": { "main": [[{ "node": "PostgreSQL: Log Message Sent + ERID", "type": "main", "index": 0 }]] },
+    "Wazzup24: Send Promo via WA/TG with ERID":        { "main": [[{ "node": "PostgreSQL: Log Message Sent + ERID", "type": "main", "index": 0 }]] },
+    "PostgreSQL: Log Message Sent + ERID": {
+      "main": [[{ "node": "IF: All Batches Done?", "type": "main", "index": 0 }]]
+    },
+    "IF: All Batches Done?": {
+      "main": [
+        [{ "node": "PostgreSQL: Count Total Sent", "type": "main", "index": 0 }],
+        [{ "node": "Split Into Batches (50 contacts)", "type": "main", "index": 0 }]
+      ]
+    },
+    "PostgreSQL: Count Total Sent": {
+      "main": [[{ "node": "VK ОРД API: Report Impressions", "type": "main", "index": 0 }]]
+    },
+    "VK ОРД API: Report Impressions": {
+      "main": [[{ "node": "PostgreSQL: Mark ERID Reported to ОРД", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": ["erid", "ord", "vk-ord", "russia", "promo", "compliance", "38-fz", "category-09"],
+  "meta": {
+    "description": "RU promo campaign with full ERID/ОРД lifecycle: register creative with VK ОРД → inject ERID token into email/SMS/messenger bodies → send → report impressions back to ОРД. Compliant with Federal Law 38-FZ.",
+    "ord_operator": "VK ОРД (https://ord.vk.com)",
+    "legal_basis": "Federal Law No. 38-FZ on Advertising, amended 2023",
+    "version": "1.0.0",
+    "impl": "impl-1"
+  }
+}

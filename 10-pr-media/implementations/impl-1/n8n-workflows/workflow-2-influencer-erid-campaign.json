@@ -1,0 +1,378 @@
+{
+  "name": "PR-02: Influencer Campaign — ERID Registration → Publish → Track",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "influencer-campaign-start",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "node-campaign-trigger",
+      "name": "Campaign Launch Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 320],
+      "webhookId": "influencer-campaign-webhook-002",
+      "notes": "Triggered by CRM (HubSpot deal stage change) or manual POST. Expected payload: {campaign_id, advertiser_inn, influencer_handle, platform, content_text, content_images[], product_name, campaign_budget_rub, campaign_start_date, campaign_end_date}"
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "campaign_id",
+              "value": "={{ $json.campaign_id || 'CAMP-' + Date.now() }}"
+            },
+            {
+              "name": "advertiser_inn",
+              "value": "={{ $json.advertiser_inn || $env.ADVERTISER_INN }}"
+            },
+            {
+              "name": "advertiser_name",
+              "value": "={{ $json.advertiser_name || $env.ADVERTISER_LEGAL_NAME }}"
+            },
+            {
+              "name": "influencer_handle",
+              "value": "={{ $json.influencer_handle }}"
+            },
+            {
+              "name": "platform",
+              "value": "={{ $json.platform }}"
+            },
+            {
+              "name": "content_text",
+              "value": "={{ $json.content_text }}"
+            },
+            {
+              "name": "product_name",
+              "value": "={{ $json.product_name }}"
+            },
+            {
+              "name": "campaign_budget_rub",
+              "value": "={{ $json.campaign_budget_rub || 0 }}"
+            },
+            {
+              "name": "campaign_start_date",
+              "value": "={{ $json.campaign_start_date || $now }}"
+            },
+            {
+              "name": "campaign_end_date",
+              "value": "={{ $json.campaign_end_date }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-normalize-campaign",
+      "name": "Normalize Campaign Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [460, 320],
+      "notes": "Normalizes campaign payload. Sets defaults from .env for advertiser INN and legal name. These are required for ОРД registration."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO campaigns (campaign_id, advertiser_name, advertiser_inn, influencer_handle, platform, product_name, campaign_budget_rub, campaign_start_date, campaign_end_date, status, created_at) VALUES ('{{ $json.campaign_id }}', '{{ $json.advertiser_name }}', '{{ $json.advertiser_inn }}', '{{ $json.influencer_handle }}', '{{ $json.platform }}', '{{ $json.product_name }}', {{ $json.campaign_budget_rub }}, '{{ $json.campaign_start_date }}', '{{ $json.campaign_end_date }}', 'pending_erid', NOW()) ON CONFLICT (campaign_id) DO UPDATE SET status = 'pending_erid', updated_at = NOW() RETURNING id;"
+      },
+      "id": "node-save-campaign-db",
+      "name": "Save Campaign to PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [680, 320],
+      "notes": "Persists campaign record before ERID registration. Status = pending_erid. Any failure after this point is recoverable — the campaign can be resumed from this state."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ORD_MTS_BASE_URL }}/creatives",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.ORD_MTS_CLIENT_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Client-ID",
+              "value": "={{ $env.ORD_MTS_CLIENT_ID }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"advertiser\": {\n    \"inn\": \"{{ $json.advertiser_inn }}\",\n    \"name\": \"{{ $json.advertiser_name }}\"\n  },\n  \"creative\": {\n    \"type\": \"text_image\",\n    \"text\": \"{{ $json.content_text }}\",\n    \"platform\": \"{{ $json.platform }}\",\n    \"product\": \"{{ $json.product_name }}\",\n    \"start_date\": \"{{ $json.campaign_start_date }}\",\n    \"end_date\": \"{{ $json.campaign_end_date }}\"\n  },\n  \"contractor\": {\n    \"type\": \"influencer\",\n    \"handle\": \"{{ $json.influencer_handle }}\"\n  },\n  \"budget_rub\": {{ $json.campaign_budget_rub }},\n  \"external_id\": \"{{ $json.campaign_id }}\"\n}",
+        "options": {
+          "timeout": 30000,
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 5000
+          }
+        }
+      },
+      "id": "node-ord-register",
+      "name": "МТС ОРД — Register Creative",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [900, 320],
+      "notes": "Registers ad creative with МТС ОРД (ord.mts.ru). This is the MANDATORY step for ФЗ-38 compliance. Returns ERID token in response. If this step fails, the campaign MUST NOT proceed. Fine: ₽100,000–500,000 per unmarked post."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.erid || $json.token || $json.creative_id }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "node-check-erid",
+      "name": "ERID Token Received?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [1120, 320],
+      "notes": "Hard compliance gate. If ОРД did not return an ERID token, the workflow stops and fires a Slack alert. Campaign MUST NOT publish without ERID. This prevents ₽100K-500K fines."
+    },
+    {
+      "parameters": {
+        "jsCode": "const ordResponse = $input.first().json;\nconst campaignData = $('Normalize Campaign Data').first().json;\n\nconst erid = ordResponse.erid || ordResponse.token || ordResponse.creative_id || ordResponse.data?.erid;\n\nif (!erid) {\n  throw new Error('[ERID_COMPLIANCE] ОРД registration failed: no ERID token in response. Campaign BLOCKED. See ordResponse: ' + JSON.stringify(ordResponse));\n}\n\n// Format the mandatory disclosure text per ФЗ-38 requirements\nconst eridDisclosure = `Реклама. Erid: ${erid}. ${campaignData.advertiser_name}`;\n\n// Append ERID disclosure to content text\nconst publishText = campaignData.content_text + '\\n\\n' + eridDisclosure;\n\nreturn [{\n  json: {\n    ...campaignData,\n    erid: erid,\n    erid_disclosure: eridDisclosure,\n    publish_text: publishText,\n    ord_response: ordResponse,\n    erid_registered_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-build-publish-text",
+      "name": "Build ERID-Compliant Post Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 320],
+      "notes": "Appends mandatory ERID disclosure to post text. Format: 'Реклама. Erid: [TOKEN]. [Advertiser Legal Name]' — this exact format is required by ФЗ-38. Any deviation can result in fine."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO erid_tokens (campaign_id, erid_token, ord_platform, registered_at, status, ord_response) VALUES ('{{ $json.campaign_id }}', '{{ $json.erid }}', 'mts_ord', '{{ $json.erid_registered_at }}', 'active', '{{ JSON.stringify($json.ord_response).replace(/'/g, \"''\") }}') ON CONFLICT (campaign_id) DO UPDATE SET erid_token = EXCLUDED.erid_token, status = 'active', updated_at = NOW();"
+      },
+      "id": "node-save-erid-db",
+      "name": "Save ERID Token to PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1560, 220],
+      "notes": "Persists ERID token and ОРД registration receipt to PostgreSQL. Required for ЕРИР reporting (must file within 30 days of campaign end). Also used for ERID compliance rate dashboard."
+    },
+    {
+      "parameters": {
+        "rules": {
+          "rules": [
+            {
+              "value1": "={{ $json.platform }}",
+              "value2": "vk",
+              "output": 0
+            },
+            {
+              "value1": "={{ $json.platform }}",
+              "value2": "telegram",
+              "output": 1
+            }
+          ],
+          "fallbackOutput": 2
+        },
+        "options": {}
+      },
+      "id": "node-route-platform",
+      "name": "Route by Platform",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 2,
+      "position": [1560, 400],
+      "notes": "Routes to platform-specific publish node. 0=VK, 1=Telegram, 2=Other (log + manual). Each platform has different API call format but all require ERID in post text."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.vk.com/method/wall.post",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "owner_id",
+              "value": "=-{{ $env.VK_GROUP_ID }}"
+            },
+            {
+              "name": "message",
+              "value": "={{ $json.publish_text }}"
+            },
+            {
+              "name": "from_group",
+              "value": "=1"
+            },
+            {
+              "name": "access_token",
+              "value": "={{ $env.VK_SERVICE_KEY }}"
+            },
+            {
+              "name": "v",
+              "value": "5.199"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-publish-vk",
+      "name": "Publish to VK (with ERID)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1780, 280],
+      "notes": "Posts ERID-marked content to VK group wall. The publish_text already includes 'Реклама. Erid: TOKEN. ADVERTISER NAME' appended. Saves VK post ID for reach tracking."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_CHANNEL_ID }}\",\n  \"text\": \"{{ $json.publish_text }}\",\n  \"parse_mode\": \"Markdown\",\n  \"disable_web_page_preview\": false\n}",
+        "options": {}
+      },
+      "id": "node-publish-telegram",
+      "name": "Publish to Telegram (with ERID)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1780, 420],
+      "notes": "Posts ERID-marked content to Telegram channel. The Bot must be admin in the channel. ERID disclosure is already in publish_text."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SLACK_BOT_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $env.SLACK_PR_ALERTS_CHANNEL }}\",\n  \"text\": \":white_check_mark: ERID campaign published — {{ $json.platform }}\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \":white_check_mark: *Campaign Published with ERID Compliance*\" }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        { \"type\": \"mrkdwn\", \"text\": \"*Campaign ID:* {{ $json.campaign_id }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Platform:* {{ $json.platform }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Influencer:* {{ $json.influencer_handle }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*ERID Token:* `{{ $json.erid }}`\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Product:* {{ $json.product_name }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Budget:* ₽{{ $json.campaign_budget_rub }}\" }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*ERID Disclosure:* `{{ $json.erid_disclosure }}`\" }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [{ \"type\": \"mrkdwn\", \"text\": \":calendar: ЕРИР report due: {{ new Date(new Date($json.campaign_end_date).getTime() + 30*24*60*60*1000).toISOString().split('T')[0] }}\" }]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node-slack-published",
+      "name": "Slack — Campaign Published",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1780, 560],
+      "notes": "Posts confirmation to Slack with ERID token, campaign details, and ЕРИР reporting deadline (30 days after campaign end). Team is reminded to file ЕРИР report."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Schedule ERIR reporting reminder: campaign_end_date + 25 days (5 days buffer before 30-day deadline)\nconst campaign = $('Build ERID-Compliant Post Text').first().json;\nconst endDate = new Date(campaign.campaign_end_date);\nconst reminderDate = new Date(endDate.getTime() + 25 * 24 * 60 * 60 * 1000);\n\nreturn [{\n  json: {\n    campaign_id: campaign.campaign_id,\n    erid: campaign.erid,\n    platform: campaign.platform,\n    influencer_handle: campaign.influencer_handle,\n    campaign_end_date: campaign.campaign_end_date,\n    erir_reminder_date: reminderDate.toISOString(),\n    erir_deadline_date: new Date(endDate.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),\n    message: `Campaign ${campaign.campaign_id} ERID=${campaign.erid} — ЕРИР report must be filed by ${new Date(endDate.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]}`\n  }\n}];"
+      },
+      "id": "node-schedule-erir",
+      "name": "Schedule ЕРИР Reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2000, 400],
+      "notes": "Calculates ЕРИР reminder date (campaign end + 25 days, giving 5-day buffer before 30-day statutory deadline). This data is stored for the erid-bulk-sync.sh script to pick up."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE campaigns SET status = 'published', erid_token = '{{ $json.erid }}', published_at = NOW(), erir_due_date = '{{ $json.erir_deadline_date }}' WHERE campaign_id = '{{ $json.campaign_id }}'; INSERT INTO audit_log (entity_type, entity_id, action, actor, metadata, created_at) VALUES ('campaign', '{{ $json.campaign_id }}', 'published_with_erid', 'n8n-workflow-2', '{\"erid\": \"{{ $json.erid }}\", \"platform\": \"{{ $json.platform }}\"}', NOW());"
+      },
+      "id": "node-update-campaign-published",
+      "name": "Update Campaign Status — Published",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [2200, 400],
+      "notes": "Updates campaign status to published, records ERID token, sets ЕРИР due date. Audit log entry created for compliance trail."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SLACK_BOT_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $env.SLACK_CRISIS_CHANNEL }}\",\n  \"text\": \":x: ERID REGISTRATION FAILED — Campaign BLOCKED\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": { \"type\": \"plain_text\", \"text\": \":x: COMPLIANCE FAILURE: ERID Not Received\" }\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*Campaign ID:* {{ $('Normalize Campaign Data').first().json.campaign_id }}\\n*Platform:* {{ $('Normalize Campaign Data').first().json.platform }}\\n*Influencer:* {{ $('Normalize Campaign Data').first().json.influencer_handle }}\\n\\n:warning: Campaign has been *BLOCKED* — ОРД did not return an ERID token.\\nPost must NOT be published without ERID (ФЗ-38 fine: ₽100,000–500,000 per post).\\n\\nManual action required: Check ord.mts.ru and retry registration.\" }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node-slack-erid-failed",
+      "name": "Slack — ERID Failure Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1340, 540],
+      "notes": "Hard compliance failure alert. Campaign is blocked when ОРД does not return ERID. Team must resolve manually. This node fires when the ERID check filter rejects the workflow."
+    }
+  ],
+  "connections": {
+    "Campaign Launch Webhook": {
+      "main": [[{"node": "Normalize Campaign Data", "type": "main", "index": 0}]]
+    },
+    "Normalize Campaign Data": {
+      "main": [[{"node": "Save Campaign to PostgreSQL", "type": "main", "index": 0}]]
+    },
+    "Save Campaign to PostgreSQL": {
+      "main": [[{"node": "МТС ОРД — Register Creative", "type": "main", "index": 0}]]
+    },
+    "МТС ОРД — Register Creative": {
+      "main": [[{"node": "ERID Token Received?", "type": "main", "index": 0}]]
+    },
+    "ERID Token Received?": {
+      "main": [
+        [{"node": "Build ERID-Compliant Post Text", "type": "main", "index": 0}],
+        [{"node": "Slack — ERID Failure Alert", "type": "main", "index": 0}]
+      ]
+    },
+    "Build ERID-Compliant Post Text": {
+      "main": [[
+        {"node": "Save ERID Token to PostgreSQL", "type": "main", "index": 0},
+        {"node": "Route by Platform", "type": "main", "index": 0}
+      ]]
+    },
+    "Route by Platform": {
+      "main": [
+        [{"node": "Publish to VK (with ERID)", "type": "main", "index": 0}],
+        [{"node": "Publish to Telegram (with ERID)", "type": "main", "index": 0}],
+        [{"node": "Slack — Campaign Published", "type": "main", "index": 0}]
+      ]
+    },
+    "Publish to VK (with ERID)": {
+      "main": [[{"node": "Slack — Campaign Published", "type": "main", "index": 0}]]
+    },
+    "Publish to Telegram (with ERID)": {
+      "main": [[{"node": "Slack — Campaign Published", "type": "main", "index": 0}]]
+    },
+    "Slack — Campaign Published": {
+      "main": [[{"node": "Schedule ЕРИР Reminder", "type": "main", "index": 0}]]
+    },
+    "Schedule ЕРИР Reminder": {
+      "main": [[{"node": "Update Campaign Status — Published", "type": "main", "index": 0}]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": ["pr", "influencer", "erid", "fz-38", "ord", "vk", "telegram", "compliance"],
+  "notes": "PR Workflow 2: Influencer Campaign with mandatory ERID compliance. Registers creative in МТС ОРД, receives ERID token, appends mandatory disclosure to post text, publishes to VK/Telegram, schedules ЕРИР report reminder. COMPLIANCE GATE: if ERID not received, campaign is BLOCKED and Slack alert fires. Fine prevention value: ₽100K–500K per post."
+}

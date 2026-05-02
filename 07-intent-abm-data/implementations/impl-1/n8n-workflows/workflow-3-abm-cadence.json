@@ -1,0 +1,128 @@
+{
+  "name": "ABM Workflow 3: Account ABM Cadence Orchestration",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "n1-schedule",
+      "name": "Mon–Fri 08:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pull accounts eligible for ABM cadence from Postgres\n// Eligible: HOT or WARM tier, not already in active cadence, ICP match=true\n\nconst { Client } = require('pg');\nconst client = new Client({ connectionString: process.env.DATABASE_URL });\nawait client.connect();\n\nconst { rows } = await client.query(`\n  SELECT\n    a.id,\n    a.domain,\n    a.company_name,\n    a.tier,\n    a.composite_score,\n    a.employee_count,\n    a.industry,\n    a.technologies,\n    COALESCE(c.status, 'not_started') AS cadence_status,\n    c.id AS cadence_id\n  FROM accounts a\n  LEFT JOIN cadences c ON c.domain = a.domain AND c.status IN ('active')\n  WHERE a.tier IN ('HOT', 'WARM')\n    AND c.id IS NULL  -- no active cadence\n    AND a.composite_score >= $1\n    AND a.last_seen_at >= NOW() - INTERVAL '7 days'  -- intent within last week\n  ORDER BY a.composite_score DESC, a.tier ASC\n  LIMIT 50\n`, [parseInt(process.env.WARM_SCORE_THRESHOLD || '40')]);\n\nawait client.end();\n\n$logger.info(`[ABM_CADENCE] Found ${rows.length} accounts eligible for cadence enrollment`);\n\nreturn rows.map(row => ({ json: row }));"
+      },
+      "id": "n2-eligible-accounts",
+      "name": "Pull Cadence-Eligible Accounts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate account-specific pitch using Claude Opus 4.7\n// See ai-scripts/pitch-personalizer.ts for full implementation\n// This is the n8n-embedded version calling the same Claude API\n\nconst item = $input.first().json;\n\ntry {\n  const prompt = `You are a senior B2B account executive. Generate a concise, highly personalized ABM pitch for the following account.\n\nAccount Details:\n- Company: ${item.company_name}\n- Domain: ${item.domain}\n- Industry: ${item.industry || 'Unknown'}\n- Employees: ${item.employee_count || 'Unknown'}\n- ABM Tier: ${item.tier} (score: ${item.composite_score}/100)\n- Technologies detected: ${JSON.stringify(item.technologies || [])}\n- Our ICP description: ${process.env.COMPANY_ICP_DESCRIPTION}\n\nWrite THREE versions:\n1. Email subject line (max 8 words, no spam words)\n2. Email opening paragraph (3 sentences, ultra-specific to their context)\n3. LinkedIn InMail first message (max 150 chars)\n\nFormat as JSON: { \"email_subject\": \"\", \"email_opener\": \"\", \"linkedin_inmail\": \"\" }`;\n\n  const response = await $http.request({\n    method: 'POST',\n    url: 'https://api.anthropic.com/v1/messages',\n    headers: {\n      'x-api-key': process.env.ANTHROPIC_API_KEY,\n      'anthropic-version': '2023-06-01',\n      'Content-Type': 'application/json'\n    },\n    body: {\n      model: 'claude-opus-4-7',\n      messages: [{ role: 'user', content: prompt }]\n    }\n  });\n\n  const rawText = response.data?.content?.[0]?.text || '{}';\n  let pitch;\n  try {\n    // Extract JSON from response\n    const jsonMatch = rawText.match(/\\{[\\s\\S]+\\}/);\n    pitch = JSON.parse(jsonMatch?.[0] || '{}');\n  } catch {\n    pitch = { email_subject: 'Quick question about your stack', email_opener: rawText.slice(0, 200), linkedin_inmail: rawText.slice(0, 150) };\n  }\n\n  $logger.info(`[ABM_CADENCE] Pitch generated for ${item.company_name}`);\n  return [{ json: { ...item, pitch } }];\n\n} catch (err) {\n  $logger.error(`[ABM_CADENCE] Claude pitch generation failed for ${item.company_name}: ${err.message}`);\n  return [{ json: { ...item, pitch: { email_subject: 'Quick question', email_opener: '', linkedin_inmail: '' } } }];\n}"
+      },
+      "id": "n3-generate-pitch",
+      "name": "Generate Account Pitch (Claude Opus 4.7)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "n4-split",
+      "name": "Split Into Items",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Enroll account in Outreach sequence\n// Outreach API v2: https://api.outreach.io/api/v2/docs\n// Find or create prospect, then create sequence state\n// TODO: verify sequenceId must be pre-created in Outreach UI\n\nconst item = $input.first().json;\nconst pitch = item.pitch || {};\n\ntry {\n  // Step 1: Find or create prospect (first Cognism contact for this domain)\n  // Cognism contacts were stored in accounts.cognism_contacts during Workflow 1\n  // Re-fetch from Postgres here\n  const { Client } = require('pg');\n  const client = new Client({ connectionString: process.env.DATABASE_URL });\n  await client.connect();\n  const { rows } = await client.query(\n    'SELECT cognism_contacts FROM accounts WHERE domain = $1 LIMIT 1',\n    [item.domain]\n  );\n  await client.end();\n\n  const contacts = rows[0]?.cognism_contacts || [];\n  const primaryContact = contacts[0];\n\n  if (!primaryContact?.email) {\n    $logger.warn(`[ABM_CADENCE] No email for ${item.company_name} — skipping Outreach enrollment`);\n    return [{ json: { ...item, outreach_result: 'skipped_no_email' } }];\n  }\n\n  // Step 2: Create/find prospect in Outreach\n  const prospectRes = await $http.request({\n    method: 'POST',\n    url: `${process.env.OUTREACH_API_BASE}/prospects`,\n    headers: {\n      'Authorization': `Bearer ${process.env.OUTREACH_ACCESS_TOKEN}`,\n      'Content-Type': 'application/vnd.api+json'\n    },\n    body: {\n      data: {\n        type: 'prospect',\n        attributes: {\n          firstName: primaryContact.first_name,\n          lastName: primaryContact.last_name,\n          emails: [primaryContact.email],\n          title: primaryContact.title,\n          linkedInUrl: primaryContact.linkedin,\n          company: item.company_name,\n          websiteUrl: `https://${item.domain}`,\n          tags: [`abm_tier_${item.tier.toLowerCase()}`, 'abm_intent']\n        }\n      }\n    }\n  });\n\n  const prospectId = prospectRes.data?.data?.id;\n\n  // Step 3: Enroll in sequence\n  // Sequence ID must be pre-created in Outreach — look up by tier\n  const sequenceIdMap = {\n    HOT: process.env.OUTREACH_HOT_SEQUENCE_ID,\n    WARM: process.env.OUTREACH_WARM_SEQUENCE_ID\n  };\n  const sequenceId = sequenceIdMap[item.tier];\n\n  if (prospectId && sequenceId) {\n    await $http.request({\n      method: 'POST',\n      url: `${process.env.OUTREACH_API_BASE}/sequenceStates`,\n      headers: {\n        'Authorization': `Bearer ${process.env.OUTREACH_ACCESS_TOKEN}`,\n        'Content-Type': 'application/vnd.api+json'\n      },\n      body: {\n        data: {\n          type: 'sequenceState',\n          relationships: {\n            sequence: { data: { type: 'sequence', id: sequenceId } },\n            prospect: { data: { type: 'prospect', id: prospectId } }\n          }\n        }\n      }\n    });\n    $logger.info(`[ABM_CADENCE] Outreach enrollment: ${item.company_name} → sequence ${sequenceId}`);\n  }\n\n  return [{ json: { ...item, outreach_prospect_id: prospectId, outreach_result: 'enrolled' } }];\n\n} catch (err) {\n  $logger.error(`[ABM_CADENCE] Outreach enrollment failed for ${item.company_name}: ${err.message}`);\n  return [{ json: { ...item, outreach_result: `error: ${err.message}` } }];\n}"
+      },
+      "id": "n5-outreach-enroll",
+      "name": "Enroll in Outreach Email Sequence",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// LinkedIn Matched Audience: add account to ad targeting audience\n// LinkedIn Marketing API v2: https://learn.microsoft.com/en-us/linkedin/marketing/integrations/matched-audiences\n// Endpoint: POST /rest/dmpSegments/{segmentId}/contacts/add (company list upload)\n// TODO: verify dmpSegments endpoint vs newer audienceMatchingSegments endpoint (2026)\n\nconst item = $input.first().json;\nconst domain = item.domain;\n\nif (!domain) {\n  return [{ json: { ...item, linkedin_result: 'skipped_no_domain' } }];\n}\n\ntry {\n  // LinkedIn matched audience via company domain upload\n  // Use the DMP segment add endpoint\n  const response = await $http.request({\n    method: 'POST',\n    url: `https://api.linkedin.com/rest/dmpSegments/${process.env.LINKEDIN_ABM_SEGMENT_ID}/contacts/add`,\n    headers: {\n      'Authorization': `Bearer ${process.env.LINKEDIN_ACCESS_TOKEN}`,\n      'LinkedIn-Version': '202401',\n      'Content-Type': 'application/json',\n      'X-Restli-Protocol-Version': '2.0.0'\n    },\n    body: {\n      elements: [{\n        action: 'ADD',\n        userIds: [{ idType: 'SHA256_EMAIL', idValue: domain }]\n        // Note: Company domain matching — LinkedIn accepts domain as company identifier\n        // TODO: verify exact field for domain-based company matching in 2026 API\n      }]\n    }\n  });\n\n  $logger.info(`[ABM_CADENCE] LinkedIn audience add: ${item.company_name} (${domain})`);\n  return [{ json: { ...item, linkedin_audience_result: 'added' } }];\n\n} catch (err) {\n  $logger.warn(`[ABM_CADENCE] LinkedIn audience add failed for ${domain}: ${err.message}`);\n  return [{ json: { ...item, linkedin_audience_result: `error: ${err.message}` } }];\n}"
+      },
+      "id": "n6-linkedin-audience",
+      "name": "Add to LinkedIn Matched Audience",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sendoso gift trigger for HOT-tier accounts only\n// API: https://developer.sendoso.com/\n// Trigger requires: recipient name, address OR email, touch_id (pre-configured gift)\n// Note: Sendoso requires a confirmed mailing address OR allows digital gift (e-gift card)\n//       Physical gifts need address — source from Cognism contacts or manual CRM entry\n// Only trigger if: tier=HOT AND a reply event has occurred (checked in cadences table)\n\nconst item = $input.first().json;\n\nif (item.tier !== 'HOT') {\n  return [{ json: { ...item, sendoso_result: 'skipped_not_hot' } }];\n}\n\ntry {\n  const { Client } = require('pg');\n  const client = new Client({ connectionString: process.env.DATABASE_URL });\n  await client.connect();\n  const { rows } = await client.query(\n    `SELECT COUNT(*) FROM engagements WHERE domain = $1 AND event_type IN ('email_reply', 'meeting_booked')`,\n    [item.domain]\n  );\n  await client.end();\n\n  const hasReply = parseInt(rows[0]?.count || '0') > 0;\n  if (!hasReply) {\n    return [{ json: { ...item, sendoso_result: 'skipped_no_reply_yet' } }];\n  }\n\n  const { Client: Client2 } = require('pg');\n  const c2 = new Client2({ connectionString: process.env.DATABASE_URL });\n  await c2.connect();\n  const contactsRes = await c2.query('SELECT cognism_contacts FROM accounts WHERE domain = $1', [item.domain]);\n  await c2.end();\n  const contacts = contactsRes.rows[0]?.cognism_contacts || [];\n  const contact = contacts[0];\n\n  if (!contact) {\n    return [{ json: { ...item, sendoso_result: 'skipped_no_contact' } }];\n  }\n\n  const response = await $http.request({\n    method: 'POST',\n    url: `${process.env.SENDOSO_API_BASE}/sends`,\n    headers: {\n      'Authorization': `Bearer ${process.env.SENDOSO_API_KEY}`,\n      'Content-Type': 'application/json'\n    },\n    body: {\n      touch_id: process.env.SENDOSO_TOUCH_ID,\n      recipient: {\n        first_name: contact.first_name,\n        last_name: contact.last_name,\n        email: contact.email,\n        company: item.company_name\n      },\n      custom_message: `Hi ${contact.first_name}, appreciate our conversation about ${item.company_name}. Here's a small thank-you while we explore how we can help your team. — ${process.env.COMPANY_NAME}`,\n      metadata: {\n        account_domain: item.domain,\n        abm_tier: item.tier,\n        composite_score: String(item.composite_score)\n      }\n    }\n  });\n\n  $logger.info(`[ABM_CADENCE] Sendoso gift triggered for ${item.company_name}`);\n  return [{ json: { ...item, sendoso_result: 'triggered', sendoso_send_id: response.data?.id } }];\n\n} catch (err) {\n  $logger.error(`[ABM_CADENCE] Sendoso trigger failed for ${item.company_name}: ${err.message}`);\n  return [{ json: { ...item, sendoso_result: `error: ${err.message}` } }];\n}"
+      },
+      "id": "n7-sendoso",
+      "name": "Trigger Sendoso Direct Mail (HOT + Reply)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "// LinkedIn Sponsored Content: create a campaign for account-specific messaging\n// LinkedIn Marketing API v2 Campaigns: https://learn.microsoft.com/en-us/linkedin/marketing/integrations/ads/account-structure/create-and-manage-campaigns\n// This creates a Sponsored Content campaign targeting the account's Matched Audience segment\n// TODO: verify Campaign Group ID and Creative API shape in 2026\n\nconst item = $input.first().json;\n\nif (item.tier === 'COLD') {\n  return [{ json: { ...item, li_campaign_result: 'skipped_cold_tier' } }];\n}\n\ntry {\n  const campaignName = `ABM-${item.tier}-${item.domain.replace('.', '_')}-${new Date().toISOString().split('T')[0]}`;\n\n  const response = await $http.request({\n    method: 'POST',\n    url: 'https://api.linkedin.com/rest/adCampaigns',\n    headers: {\n      'Authorization': `Bearer ${process.env.LINKEDIN_ACCESS_TOKEN}`,\n      'LinkedIn-Version': '202401',\n      'Content-Type': 'application/json',\n      'X-Restli-Protocol-Version': '2.0.0'\n    },\n    body: {\n      account: process.env.LINKEDIN_AD_ACCOUNT_ID,\n      campaignGroup: process.env.LINKEDIN_CAMPAIGN_GROUP_ID,\n      name: campaignName,\n      type: 'SPONSORED_UPDATES',\n      status: 'ACTIVE',\n      costType: 'CPM',\n      dailyBudget: {\n        amount: item.tier === 'HOT' ? '50' : '20',\n        currencyCode: 'USD'\n      },\n      targeting: {\n        includedTargetingFacets: {\n          firstPartyAudienceGroups: [{ audiences: [process.env.LINKEDIN_ABM_SEGMENT_ID] }]\n        }\n      },\n      locale: { country: 'US', language: 'en' },\n      objectiveType: 'WEBSITE_VISIT',\n      unitCostAmount: { amount: '5', currencyCode: 'USD' }\n    }\n  });\n\n  $logger.info(`[ABM_CADENCE] LinkedIn campaign created: ${campaignName}`);\n  return [{ json: { ...item, li_campaign_id: response.data?.id, li_campaign_result: 'created' } }];\n\n} catch (err) {\n  $logger.warn(`[ABM_CADENCE] LinkedIn campaign creation failed for ${item.company_name}: ${err.message}`);\n  return [{ json: { ...item, li_campaign_result: `error: ${err.message}` } }];\n}"
+      },
+      "id": "n8-linkedin-ads",
+      "name": "Create LinkedIn Sponsored Content Campaign",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Record cadence enrollment in Postgres\nconst { Client } = require('pg');\nconst client = new Client({ connectionString: process.env.DATABASE_URL });\nawait client.connect();\n\nconst item = $input.first().json;\n\ntry {\n  await client.query(`\n    INSERT INTO cadences (domain, company_name, tier, composite_score, status, channels,\n      outreach_prospect_id, linkedin_campaign_id, sendoso_send_id, sendoso_eligible, enrolled_at)\n    VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, NOW())\n    ON CONFLICT (domain)\n    DO UPDATE SET\n      tier = EXCLUDED.tier,\n      composite_score = EXCLUDED.composite_score,\n      status = 'active',\n      channels = EXCLUDED.channels,\n      outreach_prospect_id = COALESCE(EXCLUDED.outreach_prospect_id, cadences.outreach_prospect_id),\n      linkedin_campaign_id = COALESCE(EXCLUDED.linkedin_campaign_id, cadences.linkedin_campaign_id),\n      sendoso_send_id = COALESCE(EXCLUDED.sendoso_send_id, cadences.sendoso_send_id),\n      sendoso_eligible = EXCLUDED.sendoso_eligible,\n      enrolled_at = NOW()\n  `, [\n    item.domain,\n    item.company_name,\n    item.tier,\n    item.composite_score,\n    JSON.stringify({\n      outreach: item.outreach_result,\n      linkedin_audience: item.linkedin_audience_result,\n      linkedin_ads: item.li_campaign_result,\n      sendoso: item.sendoso_result\n    }),\n    item.outreach_prospect_id,\n    item.li_campaign_id,\n    item.sendoso_send_id,\n    item.tier === 'HOT'\n  ]);\n} catch (err) {\n  $logger.error(`[ABM_CADENCE] DB cadence record failed for ${item.domain}: ${err.message}`);\n} finally {\n  await client.end();\n}\n\n$logger.info(`[ABM_CADENCE] Cadence enrolled and logged: ${item.company_name} (${item.tier})`);\nreturn [$input.first()];"
+      },
+      "id": "n9-db-cadence",
+      "name": "Record Cadence in Postgres",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    }
+  ],
+  "connections": {
+    "Mon–Fri 08:00 UTC": { "main": [[{ "node": "Pull Cadence-Eligible Accounts", "type": "main", "index": 0 }]] },
+    "Pull Cadence-Eligible Accounts": { "main": [[{ "node": "Generate Account Pitch (Claude Opus 4.7)", "type": "main", "index": 0 }]] },
+    "Generate Account Pitch (Claude Opus 4.7)": { "main": [[{ "node": "Split Into Items", "type": "main", "index": 0 }]] },
+    "Split Into Items": {
+      "main": [[
+        { "node": "Enroll in Outreach Email Sequence", "type": "main", "index": 0 },
+        { "node": "Add to LinkedIn Matched Audience", "type": "main", "index": 0 },
+        { "node": "Trigger Sendoso Direct Mail (HOT + Reply)", "type": "main", "index": 0 }
+      ]]
+    },
+    "Enroll in Outreach Email Sequence": { "main": [[{ "node": "Create LinkedIn Sponsored Content Campaign", "type": "main", "index": 0 }]] },
+    "Add to LinkedIn Matched Audience": { "main": [[{ "node": "Create LinkedIn Sponsored Content Campaign", "type": "main", "index": 0 }]] },
+    "Trigger Sendoso Direct Mail (HOT + Reply)": { "main": [[{ "node": "Create LinkedIn Sponsored Content Campaign", "type": "main", "index": 0 }]] },
+    "Create LinkedIn Sponsored Content Campaign": { "main": [[{ "node": "Record Cadence in Postgres", "type": "main", "index": 0 }]] }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": ["abm", "cadence", "outreach", "linkedin", "sendoso"],
+  "meta": {
+    "description": "Mon-Fri 08:00: Pull eligible accounts → generate Claude pitch → parallel: Outreach enroll + LI Matched Audience + Sendoso DM trigger + LI Sponsored Content → log to Postgres",
+    "version": "1.0.0"
+  }
+}

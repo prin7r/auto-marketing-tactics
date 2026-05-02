@@ -1,0 +1,195 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.4"/>
+    </pattern>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- Column headers -->
+  <rect x="40" y="90" width="110" height="28" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="95" y="108" fill="#0f172a" font-size="10" font-weight="700" text-anchor="middle">Category</text>
+
+  <rect x="152" y="90" width="200" height="28" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="252" y="108" fill="#0f172a" font-size="10" font-weight="700" text-anchor="middle">Role</text>
+
+  <rect x="354" y="90" width="200" height="28" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="454" y="108" fill="#0f172a" font-size="10" font-weight="700" text-anchor="middle">Key KPI</text>
+
+  <rect x="556" y="90" width="504" height="28" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808" y="108" fill="#0f172a" font-size="10" font-weight="700" text-anchor="middle">Upstream → Downstream</text>
+
+  <!-- Table rows — each 34px tall, starting at y=120 -->
+  <!-- Row background colors by pipeline stage: awareness=#fef9c3, consideration=#dbeafe, conversion=#dcfce7, loyalty=#fce7f3 -->
+  <!-- Stage: Awareness (yellow) -->
+  <!-- cat02: Paid search context -->
+  <rect x="40" y="120" width="110" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="140" fill="#92400e" font-size="9.5" font-weight="700" text-anchor="middle">cat02</text>
+  <rect x="152" y="120" width="200" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="140" fill="#334155" font-size="9.5">Paid search (context)</text>
+  <rect x="354" y="120" width="200" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="140" fill="#334155" font-size="9.5">CTR, CPC</text>
+  <rect x="556" y="120" width="504" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="140" fill="#475569" font-size="9">cat01 → cat03</text>
+
+  <!-- cat10: SEO organic -->
+  <rect x="40" y="152" width="110" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="172" fill="#92400e" font-size="9.5" font-weight="700" text-anchor="middle">cat10</text>
+  <rect x="152" y="152" width="200" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="172" fill="#334155" font-size="9.5">SEO / organic</text>
+  <rect x="354" y="152" width="200" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="172" fill="#334155" font-size="9.5">DA, rankings</text>
+  <rect x="556" y="152" width="504" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="172" fill="#475569" font-size="9">— → cat12</text>
+
+  <!-- cat13: SMM -->
+  <rect x="40" y="184" width="110" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="204" fill="#92400e" font-size="9.5" font-weight="700" text-anchor="middle">cat13</text>
+  <rect x="152" y="184" width="200" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="204" fill="#334155" font-size="9.5">Social media mgmt</text>
+  <rect x="354" y="184" width="200" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="204" fill="#334155" font-size="9.5">engagement rate</text>
+  <rect x="556" y="184" width="504" height="32" rx="0" fill="#fef9c3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="204" fill="#475569" font-size="9">cat08 → cat15</text>
+
+  <!-- Stage: Consideration (blue) -->
+  <!-- cat01: Analytics hub -->
+  <rect x="40" y="216" width="110" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="236" fill="#1e40af" font-size="9.5" font-weight="700" text-anchor="middle">cat01</text>
+  <rect x="152" y="216" width="200" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="236" fill="#334155" font-size="9.5">Analytics hub</text>
+  <rect x="354" y="216" width="200" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="236" fill="#334155" font-size="9.5">events/sec</text>
+  <rect x="556" y="216" width="504" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="236" fill="#475569" font-size="9">all → cat11</text>
+
+  <!-- cat07: Intent/ABM -->
+  <rect x="40" y="248" width="110" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="268" fill="#1e40af" font-size="9.5" font-weight="700" text-anchor="middle">cat07</text>
+  <rect x="152" y="248" width="200" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="268" fill="#334155" font-size="9.5">Intent / ABM</text>
+  <rect x="354" y="248" width="200" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="268" fill="#334155" font-size="9.5">MQL rate</text>
+  <rect x="556" y="248" width="504" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="268" fill="#475569" font-size="9">— → cat09, cat05</text>
+
+  <!-- cat08: Content factory -->
+  <rect x="40" y="280" width="110" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="300" fill="#1e40af" font-size="9.5" font-weight="700" text-anchor="middle">cat08</text>
+  <rect x="152" y="280" width="200" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="300" fill="#334155" font-size="9.5">Content factory</text>
+  <rect x="354" y="280" width="200" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="300" fill="#334155" font-size="9.5">output volume</text>
+  <rect x="556" y="280" width="504" height="32" rx="0" fill="#dbeafe" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="300" fill="#475569" font-size="9">— → cat12, cat13, cat09, cat15</text>
+
+  <!-- Stage: Conversion (green) -->
+  <!-- cat03: Google Ads -->
+  <rect x="40" y="312" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="332" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat03</text>
+  <rect x="152" y="312" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="332" fill="#334155" font-size="9.5">Google Ads</text>
+  <rect x="354" y="312" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="332" fill="#334155" font-size="9.5">ROAS</text>
+  <rect x="556" y="312" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="332" fill="#475569" font-size="9">cat01 → cat11</text>
+
+  <!-- cat04: DV360 RTB -->
+  <rect x="40" y="344" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="364" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat04</text>
+  <rect x="152" y="344" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="364" fill="#334155" font-size="9.5">DV360 RTB</text>
+  <rect x="354" y="344" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="364" fill="#334155" font-size="9.5">CPM pacing</text>
+  <rect x="556" y="344" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="364" fill="#475569" font-size="9">cat11 → —</text>
+
+  <!-- cat05: LinkedIn/Meta -->
+  <rect x="40" y="376" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="396" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat05</text>
+  <rect x="152" y="376" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="396" fill="#334155" font-size="9.5">LinkedIn / Meta</text>
+  <rect x="354" y="376" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="396" fill="#334155" font-size="9.5">CPL</text>
+  <rect x="556" y="376" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="396" fill="#475569" font-size="9">cat07 → cat11</text>
+
+  <!-- cat06: Programmatic -->
+  <rect x="40" y="408" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="428" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat06</text>
+  <rect x="152" y="408" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="428" fill="#334155" font-size="9.5">Programmatic display</text>
+  <rect x="354" y="408" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="428" fill="#334155" font-size="9.5">CPA</text>
+  <rect x="556" y="408" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="428" fill="#475569" font-size="9">cat01, cat16 → cat11</text>
+
+  <!-- cat09: Email -->
+  <rect x="40" y="440" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="460" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat09</text>
+  <rect x="152" y="440" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="460" fill="#334155" font-size="9.5">Email / deliverability</text>
+  <rect x="354" y="440" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="460" fill="#334155" font-size="9.5">open rate</text>
+  <rect x="556" y="440" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="460" fill="#475569" font-size="9">cat07, cat08 → cat11</text>
+
+  <!-- cat11: CRM/BI Snowflake -->
+  <rect x="40" y="472" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="492" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat11</text>
+  <rect x="152" y="472" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="492" fill="#334155" font-size="9.5">CRM / BI (Snowflake)</text>
+  <rect x="354" y="472" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="492" fill="#334155" font-size="9.5">dbt freshness</text>
+  <rect x="556" y="472" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="492" fill="#475569" font-size="9">cat01,05,06,09 → cat03,04,05,06</text>
+
+  <!-- cat12: Thought leadership -->
+  <rect x="40" y="504" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="524" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat12</text>
+  <rect x="152" y="504" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="524" fill="#334155" font-size="9.5">Thought leadership</text>
+  <rect x="354" y="504" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="524" fill="#334155" font-size="9.5">shares, backlinks</text>
+  <rect x="556" y="504" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="524" fill="#475569" font-size="9">cat08 → —</text>
+
+  <!-- cat14: Affiliate -->
+  <rect x="40" y="536" width="110" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="556" fill="#166534" font-size="9.5" font-weight="700" text-anchor="middle">cat14</text>
+  <rect x="152" y="536" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="556" fill="#334155" font-size="9.5">Affiliate</text>
+  <rect x="354" y="536" width="200" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="556" fill="#334155" font-size="9.5">commission %</text>
+  <rect x="556" y="536" width="504" height="32" rx="0" fill="#dcfce7" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="556" fill="#475569" font-size="9">— → cat11</text>
+
+  <!-- Stage: Loyalty (pink) -->
+  <!-- cat15: Reputation -->
+  <rect x="40" y="568" width="110" height="32" rx="0" fill="#fce7f3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="95" y="588" fill="#9d174d" font-size="9.5" font-weight="700" text-anchor="middle">cat15</text>
+  <rect x="152" y="568" width="200" height="32" rx="0" fill="#fce7f3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="162" y="588" fill="#334155" font-size="9.5">Reputation mgmt</text>
+  <rect x="354" y="568" width="200" height="32" rx="0" fill="#fce7f3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="364" y="588" fill="#334155" font-size="9.5">NPS, review count</text>
+  <rect x="556" y="568" width="504" height="32" rx="0" fill="#fce7f3" opacity="0.5" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="566" y="588" fill="#475569" font-size="9">cat08, cat13 → —</text>
+
+  <!-- Legend: pipeline stages -->
+  <g font-size="9.5" fill="#475569">
+    <rect x="40" y="605" width="10" height="10" rx="2" fill="#fef9c3" opacity="0.7" stroke="#cbd5e1"/>
+    <text x="54" y="615">Awareness</text>
+    <rect x="130" y="605" width="10" height="10" rx="2" fill="#dbeafe" opacity="0.7" stroke="#cbd5e1"/>
+    <text x="144" y="615">Consideration</text>
+    <rect x="240" y="605" width="10" height="10" rx="2" fill="#dcfce7" opacity="0.7" stroke="#cbd5e1"/>
+    <text x="254" y="615">Conversion</text>
+    <rect x="350" y="605" width="10" height="10" rx="2" fill="#fce7f3" opacity="0.7" stroke="#cbd5e1"/>
+    <text x="364" y="615">Loyalty</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="40" y1="610" x2="1060" y2="610" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="550" y="598" fill="#64748b" font-size="9.5" text-anchor="middle">16 categories · 4 pipeline stages · cat11 Snowflake is both consumer and producer</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: s011 · next: s013 · standalone</text>
+</svg>

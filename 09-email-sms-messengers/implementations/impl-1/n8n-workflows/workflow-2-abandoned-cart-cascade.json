@@ -1,0 +1,507 @@
+{
+  "name": "WF-2: Abandoned Cart Cascade (Email → SMS → WhatsApp/Telegram)",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "cart-abandoned",
+        "responseMode": "responseNode",
+        "options": { "rawBody": false }
+      },
+      "name": "Webhook: Cart Abandoned",
+      "type": "n8n-nodes-base.webhook",
+      "position": [180, 300],
+      "webhookId": "cart-abandoned-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-2 Step 1: Parse cart abandon event + detect geo_market\nconst body = $input.first().json.body || $input.first().json;\n\nconst email      = (body.email      || '').toLowerCase().trim();\nconst phone      = (body.phone      || '').replace(/\\s+/g,'').trim();\nconst name       = (body.name       || body.first_name || '').trim();\nconst cartId     = (body.cart_id    || body.cartId    || 'CART-' + Date.now()).toString();\nconst cartValue  = parseFloat(body.cart_value || body.total_price || 0);\nconst currency   = (body.currency   || 'USD').toUpperCase();\nconst items      = body.items || body.line_items || [];\nconst checkoutUrl= body.checkout_url || body.cart_url || `https://${$env.APP_DOMAIN}/checkout`;\nconst countryCode= (body.country_code || '').toUpperCase();\n\nif (!email) throw new Error('[WF2_VALIDATE] email is required for cart cascade');\n\n// Detect RU market\nconst isRU = countryCode === 'RU' || phone.startsWith('+7') || currency === 'RUB';\nconst geoMarket = isRU ? 'RU' : 'GLOBAL';\n\n// Build item list summary for messages\nconst itemsSummary = items.slice(0, 3).map(i => i.title || i.name || 'Item').join(', ');\nconst hasMoreItems = items.length > 3;\nconst itemsDisplay = hasMoreItems ? itemsSummary + ` +${items.length - 3} more` : itemsSummary;\n\n// Format price display\nconst priceDisplay = currency === 'RUB'\n  ? `${cartValue.toFixed(0)} ₽`\n  : `$${cartValue.toFixed(2)}`;\n\nreturn [{\n  cart_id: cartId,\n  email, phone, name,\n  cart_value: cartValue,\n  currency,\n  items_summary: itemsDisplay,\n  items_count: items.length,\n  checkout_url: checkoutUrl,\n  geo_market: geoMarket,\n  country_code: countryCode,\n  price_display: priceDisplay,\n  abandoned_at: new Date().toISOString(),\n  cascade_step: 0\n}];"
+      },
+      "name": "Code: Parse Cart + Detect Market",
+      "type": "n8n-nodes-base.code",
+      "position": [400, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO messages (contact_id, cart_id, channel, direction, status, content, geo_market, sent_at)\nSELECT c.id, $2, 'cart_abandon', 'outbound', 'pending', $3, $4, NOW()\nFROM contacts c WHERE c.email = $1\nRETURNING id, contact_id",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $json.email,\n  $json.cart_id,\n  JSON.stringify({ items: $json.items_summary, value: $json.price_display }),\n  $json.geo_market\n] }}"
+      },
+      "name": "PostgreSQL: Log Cart Event",
+      "type": "n8n-nodes-base.postgres",
+      "position": [620, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"accepted\",\"cart_id\":\"{{ $('Code: Parse Cart + Detect Market').first().json.cart_id }}\"}"
+      },
+      "name": "Respond: 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [620, 480]
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "minutes"
+      },
+      "name": "Wait: 30 min (Step 1 — Email)",
+      "type": "n8n-nodes-base.wait",
+      "position": [840, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.id, c.email, c.name, c.phone, c.geo_market, c.unsubscribed,\n       c.telegram_chat_id, c.wazzup_wa_id, c.unsubscribe_token\nFROM contacts c\nWHERE c.email = $1 AND c.unsubscribed = false\nLIMIT 1",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Parse Cart + Detect Market').first().json.email ] }}"
+      },
+      "name": "PostgreSQL: Check Contact (Pre-Email)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [1060, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT 1 FROM deliveries WHERE cart_id = $1 AND event_type = 'order_completed' LIMIT 1",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Parse Cart + Detect Market').first().json.cart_id ] }}"
+      },
+      "name": "PostgreSQL: Check Order Completed (Stop Guard)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [1280, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [{ "value1": "={{ $json.length }}", "operation": "equal", "value2": 0 }]
+        }
+      },
+      "name": "IF: Order NOT Completed?",
+      "type": "n8n-nodes-base.if",
+      "position": [1500, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.geo_market }}", "operation": "equal", "value2": "RU" }]
+        }
+      },
+      "name": "IF: RU Email Step 1?",
+      "type": "n8n-nodes-base.if",
+      "position": [1720, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://api.unisender.com/ru/api/sendEmail",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key",       "value": "={{ $env.UNISENDER_API_KEY }}" },
+            { "name": "format",        "value": "json" },
+            { "name": "email",         "value": "={{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.email }}" },
+            { "name": "sender_name",   "value": "={{ $env.APP_NAME_RU }}" },
+            { "name": "sender_email",  "value": "={{ $env.UNISENDER_FROM_EMAIL }}" },
+            { "name": "subject",       "value": "=Вы забыли кое-что в корзине, {{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.name || 'друг' }}" },
+            { "name": "body",          "value": "=<html><body><h2>Ваша корзина скучает по вам!</h2><p>Вы оставили в корзине: <strong>{{ $('Code: Parse Cart + Detect Market').first().json.items_summary }}</strong> на сумму <strong>{{ $('Code: Parse Cart + Detect Market').first().json.price_display }}</strong>.</p><p><a href='{{ $('Code: Parse Cart + Detect Market').first().json.checkout_url }}?utm_source=email&utm_campaign=cart_recovery_step1&utm_medium=email' style='background:#e00;color:#fff;padding:12px 24px;text-decoration:none;border-radius:4px;display:inline-block;'>Завершить покупку →</a></p><p style='font-size:11px;color:#888'>Ссылка действует 24 часа. <a href='{{ $env.UNSUBSCRIBE_ENDPOINT }}?token={{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.unsubscribe_token }}'>Отписаться</a></p></body></html>" },
+            { "name": "list_id",       "value": "={{ $env.UNISENDER_LIST_ID }}" }
+          ]
+        }
+      },
+      "name": "Unisender: Cart Recovery Email Step 1 (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1940, 200]
+    },
+    {
+      "parameters": {
+        "url": "https://api.postmarkapp.com/email",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"From\": \"{{ $env.POSTMARK_FROM_NAME }} <{{ $env.POSTMARK_FROM_EMAIL }}>\",\n  \"To\": \"{{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.email }}\",\n  \"Subject\": \"You left something behind, {{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.name || 'friend' }}\",\n  \"HtmlBody\": \"<html><body><h2>Your cart is waiting!</h2><p>You left: <strong>{{ $('Code: Parse Cart + Detect Market').first().json.items_summary }}</strong> worth <strong>{{ $('Code: Parse Cart + Detect Market').first().json.price_display }}</strong>.</p><p><a href='{{ $('Code: Parse Cart + Detect Market').first().json.checkout_url }}?utm_source=email&utm_campaign=cart_recovery_step1&utm_medium=email' style='background:#1a73e8;color:#fff;padding:12px 24px;text-decoration:none;border-radius:4px;display:inline-block;'>Complete your order →</a></p><p style='font-size:11px;color:#888'>This offer expires in 24 hours. <a href='{{ $env.UNSUBSCRIBE_ENDPOINT }}?token={{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.unsubscribe_token }}'>Unsubscribe</a></p></body></html>\",\n  \"TextBody\": \"You left {{ $('Code: Parse Cart + Detect Market').first().json.items_summary }} worth {{ $('Code: Parse Cart + Detect Market').first().json.price_display }} in your cart. Complete your order: {{ $('Code: Parse Cart + Detect Market').first().json.checkout_url }}\",\n  \"Headers\": [\n    { \"Name\": \"List-Unsubscribe\", \"Value\": \"<{{ $env.UNSUBSCRIBE_ENDPOINT }}?token={{ $('PostgreSQL: Check Contact (Pre-Email)').first().json.unsubscribe_token }}>, <mailto:unsub@{{ $env.APP_DOMAIN }}?subject=unsubscribe>\" },\n    { \"Name\": \"List-Unsubscribe-Post\", \"Value\": \"List-Unsubscribe=One-Click\" }\n  ],\n  \"Tag\": \"cart-recovery-step1\",\n  \"TrackOpens\": true,\n  \"TrackLinks\": \"HtmlAndText\"\n}"
+      },
+      "name": "Postmark: Cart Recovery Email Step 1 (Global)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1940, 400]
+    },
+    {
+      "parameters": {
+        "amount": 90,
+        "unit": "minutes"
+      },
+      "name": "Wait: 90 min (Step 2 — SMS)",
+      "type": "n8n-nodes-base.wait",
+      "position": [2160, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT 1 FROM deliveries WHERE cart_id = $1 AND event_type = 'order_completed' LIMIT 1",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Parse Cart + Detect Market').first().json.cart_id ] }}"
+      },
+      "name": "PostgreSQL: Check Order (Pre-SMS)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2380, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [{ "value1": "={{ $json.length }}", "operation": "equal", "value2": 0 }]
+        }
+      },
+      "name": "IF: Not Converted Pre-SMS?",
+      "type": "n8n-nodes-base.if",
+      "position": [2600, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT phone, geo_market, name FROM contacts WHERE email = $1 AND phone IS NOT NULL AND phone != '' AND unsubscribed = false LIMIT 1",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Parse Cart + Detect Market').first().json.email ] }}"
+      },
+      "name": "PostgreSQL: Get Phone for SMS",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2820, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $json.phone }}", "operation": "isNotEmpty" }]
+        }
+      },
+      "name": "IF: Phone Available?",
+      "type": "n8n-nodes-base.if",
+      "position": [3040, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $json.geo_market }}", "operation": "equal", "value2": "RU" }]
+        }
+      },
+      "name": "IF: RU SMS Step 2?",
+      "type": "n8n-nodes-base.if",
+      "position": [3260, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://sms.ru/sms/send",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_id", "value": "={{ $env.SMSRU_API_ID }}" },
+            { "name": "to",     "value": "={{ $('PostgreSQL: Get Phone for SMS').first().json.phone }}" },
+            { "name": "msg",    "value": "={{ `${$('PostgreSQL: Get Phone for SMS').first().json.name ? $('PostgreSQL: Get Phone for SMS').first().json.name + ', в' : 'В'} вашей корзине ${$('Code: Parse Cart + Detect Market').first().json.items_count} товара на ${$('Code: Parse Cart + Detect Market').first().json.price_display}. Оформить: ${$('Code: Parse Cart + Detect Market').first().json.checkout_url}` }}" },
+            { "name": "from",   "value": "={{ $env.SMSRU_FROM }}" },
+            { "name": "test",   "value": "={{ $env.SMSRU_TEST || '0' }}" },
+            { "name": "json",   "value": "1" }
+          ]
+        }
+      },
+      "name": "SMS.ru: Cart Recovery SMS (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [3480, 200]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "body": "={{ `Hey ${$('PostgreSQL: Get Phone for SMS').first().json.name || ''}! Your cart has ${$('Code: Parse Cart + Detect Market').first().json.items_count} item(s) worth ${$('Code: Parse Cart + Detect Market').first().json.price_display}. Complete your order: ${$('Code: Parse Cart + Detect Market').first().json.checkout_url}` }}",
+        "from": "={{ $env.TWILIO_FROM_NUMBER }}",
+        "to": "={{ $('PostgreSQL: Get Phone for SMS').first().json.phone }}"
+      },
+      "name": "Twilio: Cart Recovery SMS (Global)",
+      "type": "n8n-nodes-base.twilio",
+      "position": [3480, 400],
+      "credentials": { "twilioApi": { "name": "Twilio impl1" } }
+    },
+    {
+      "parameters": {
+        "amount": 240,
+        "unit": "minutes"
+      },
+      "name": "Wait: 4h (Step 3 — Messenger)",
+      "type": "n8n-nodes-base.wait",
+      "position": [3700, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT 1 FROM deliveries WHERE cart_id = $1 AND event_type = 'order_completed' LIMIT 1",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Parse Cart + Detect Market').first().json.cart_id ] }}"
+      },
+      "name": "PostgreSQL: Check Order (Pre-Messenger)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [3920, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [{ "value1": "={{ $json.length }}", "operation": "equal", "value2": 0 }]
+        }
+      },
+      "name": "IF: Not Converted Pre-Messenger?",
+      "type": "n8n-nodes-base.if",
+      "position": [4140, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.geo_market, c.wazzup_wa_id, c.telegram_chat_id, c.phone, c.name,\n       c.last_wa_message_at\nFROM contacts c WHERE c.email = $1 AND c.unsubscribed = false LIMIT 1",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Parse Cart + Detect Market').first().json.email ] }}"
+      },
+      "name": "PostgreSQL: Get Messenger Channels",
+      "type": "n8n-nodes-base.postgres",
+      "position": [4360, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-2 Step 3: Determine WhatsApp session status\n// WhatsApp 24h session window: if user messaged in last 24h → free-form OK\n// Otherwise → MUST use pre-approved template (HSM)\nconst contact = $input.first().json;\nconst cartData = $('Code: Parse Cart + Detect Market').first().json;\n\nconst lastWaMessageAt = contact.last_wa_message_at ? new Date(contact.last_wa_message_at) : null;\nconst hoursSinceLastMessage = lastWaMessageAt\n  ? (Date.now() - lastWaMessageAt.getTime()) / (1000 * 60 * 60)\n  : 999;\n\n// Session active = user messaged us within 24h\nconst waSessionActive = hoursSinceLastMessage < 24;\n\n// For RU market: prefer Wazzup24; for Global: prefer Twilio WhatsApp\nconst isRU = contact.geo_market === 'RU';\n\n// Message content\nconst freeformMsg = isRU\n  ? `🛒 ${contact.name ? contact.name + ', в' : 'В'} вашей корзине: ${cartData.items_summary} на ${cartData.price_display}.\\n\\nЗавершите покупку сейчас: ${cartData.checkout_url}\\n\\nСкидка 5% с кодом CART5 — только 2 часа!`\n  : `🛒 ${contact.name ? contact.name + ', your' : 'Your'} cart is waiting!\\n\\nItems: ${cartData.items_summary}\\nTotal: ${cartData.price_display}\\n\\nComplete your order: ${cartData.checkout_url}\\n\\nUse code CART5 for 5% off — expires in 2 hours!`;\n\nreturn [{\n  ...contact,\n  wa_session_active: waSessionActive,\n  is_ru: isRU,\n  freeform_message: freeformMsg,\n  checkout_url: cartData.checkout_url,\n  items_summary: cartData.items_summary,\n  price_display: cartData.price_display,\n  name: contact.name || '',\n  // Template params for pre-approved HSM (WhatsApp template)\n  template_params: [\n    contact.name || 'there',\n    cartData.items_summary,\n    cartData.checkout_url,\n    '5%',\n    '2 hours'\n  ]\n}];"
+      },
+      "name": "Code: Check WhatsApp Session Window",
+      "type": "n8n-nodes-base.code",
+      "position": [4580, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $json.geo_market }}", "operation": "equal", "value2": "RU" }]
+        }
+      },
+      "name": "IF: RU Messenger?",
+      "type": "n8n-nodes-base.if",
+      "position": [4800, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $('Code: Check WhatsApp Session Window').first().json.wa_session_active }}", "value2": true }]
+        }
+      },
+      "name": "IF: WA Session Active (RU)?",
+      "type": "n8n-nodes-base.if",
+      "position": [5020, 200]
+    },
+    {
+      "parameters": {
+        "url": "https://api.wazzup24.com/v3/message",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": { "name": "Authorization", "value": "=Bearer {{ $env.WAZZUP_API_KEY }}" },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"channelId\": \"{{ $env.WAZZUP_CHANNEL_ID }}\",\n  \"chatType\": \"whatsapp\",\n  \"chatId\": \"{{ $('Code: Check WhatsApp Session Window').first().json.wazzup_wa_id || $('PostgreSQL: Get Messenger Channels').first().json.phone }}\",\n  \"text\": \"{{ $('Code: Check WhatsApp Session Window').first().json.freeform_message }}\"\n}"
+      },
+      "name": "Wazzup24: Free-form WA Cart Recovery (RU, Session Active)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [5240, 140]
+    },
+    {
+      "parameters": {
+        "url": "https://api.wazzup24.com/v3/message",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": { "name": "Authorization", "value": "=Bearer {{ $env.WAZZUP_API_KEY }}" },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"channelId\": \"{{ $env.WAZZUP_CHANNEL_ID }}\",\n  \"chatType\": \"whatsapp\",\n  \"chatId\": \"{{ $('Code: Check WhatsApp Session Window').first().json.wazzup_wa_id || $('PostgreSQL: Get Messenger Channels').first().json.phone }}\",\n  \"templateName\": \"abandoned_cart_recovery_v1\",\n  \"templateParams\": {{ JSON.stringify($('Code: Check WhatsApp Session Window').first().json.template_params) }}\n}"
+      },
+      "name": "Wazzup24: Template WA Cart Recovery (RU, Cold)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [5240, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $('Code: Check WhatsApp Session Window').first().json.wa_session_active }}", "value2": true }]
+        }
+      },
+      "name": "IF: WA Session Active (Global)?",
+      "type": "n8n-nodes-base.if",
+      "position": [5020, 420]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "create",
+        "body": "={{ $('Code: Check WhatsApp Session Window').first().json.freeform_message }}",
+        "profileName": "={{ $env.TWILIO_WHATSAPP_FROM }}",
+        "to": "=whatsapp:{{ $('PostgreSQL: Get Messenger Channels').first().json.phone }}"
+      },
+      "name": "Twilio WA: Free-form Cart Recovery (Global, Session Active)",
+      "type": "n8n-nodes-base.twilio",
+      "position": [5240, 380],
+      "credentials": { "twilioApi": { "name": "Twilio impl1" } }
+    },
+    {
+      "parameters": {
+        "url": "https://api.twilio.com/2010-04-01/Accounts/{{ $env.TWILIO_ACCOUNT_SID }}/Messages.json",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "httpBasicAuth": { "user": "={{ $env.TWILIO_ACCOUNT_SID }}", "password": "={{ $env.TWILIO_AUTH_TOKEN }}" },
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "From", "value": "={{ $env.TWILIO_WHATSAPP_FROM }}" },
+            { "name": "To",   "value": "=whatsapp:{{ $('PostgreSQL: Get Messenger Channels').first().json.phone }}" },
+            { "name": "ContentSid", "value": "={{ $env.TWILIO_WHATSAPP_TEMPLATE_SID }}" },
+            { "name": "ContentVariables", "value": "={{ JSON.stringify({ '1': $('Code: Check WhatsApp Session Window').first().json.name || 'there', '2': $('Code: Check WhatsApp Session Window').first().json.items_summary, '3': $('Code: Check WhatsApp Session Window').first().json.checkout_url, '4': '5%', '5': '2 hours' }) }}" }
+          ]
+        }
+      },
+      "name": "Twilio WA: Template Cart Recovery (Global, Cold)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [5240, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO deliveries (contact_email, cart_id, channel, step, status, sent_at, geo_market)\nVALUES ($1, $2, 'messenger', 3, 'sent', NOW(), $3)",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $('Code: Parse Cart + Detect Market').first().json.email,\n  $('Code: Parse Cart + Detect Market').first().json.cart_id,\n  $('Code: Parse Cart + Detect Market').first().json.geo_market\n] }}"
+      },
+      "name": "PostgreSQL: Log Cascade Complete",
+      "type": "n8n-nodes-base.postgres",
+      "position": [5460, 340],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    }
+  ],
+  "connections": {
+    "Webhook: Cart Abandoned": {
+      "main": [[{ "node": "Code: Parse Cart + Detect Market", "type": "main", "index": 0 }]]
+    },
+    "Code: Parse Cart + Detect Market": {
+      "main": [[{ "node": "PostgreSQL: Log Cart Event", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Log Cart Event": {
+      "main": [
+        [{ "node": "Wait: 30 min (Step 1 — Email)", "type": "main", "index": 0 }],
+        [{ "node": "Respond: 202 Accepted", "type": "main", "index": 0 }]
+      ]
+    },
+    "Wait: 30 min (Step 1 — Email)": {
+      "main": [[{ "node": "PostgreSQL: Check Contact (Pre-Email)", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Check Contact (Pre-Email)": {
+      "main": [[{ "node": "PostgreSQL: Check Order Completed (Stop Guard)", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Check Order Completed (Stop Guard)": {
+      "main": [[{ "node": "IF: Order NOT Completed?", "type": "main", "index": 0 }]]
+    },
+    "IF: Order NOT Completed?": {
+      "main": [
+        [{ "node": "IF: RU Email Step 1?", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "IF: RU Email Step 1?": {
+      "main": [
+        [{ "node": "Unisender: Cart Recovery Email Step 1 (RU)", "type": "main", "index": 0 }],
+        [{ "node": "Postmark: Cart Recovery Email Step 1 (Global)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Unisender: Cart Recovery Email Step 1 (RU)":   { "main": [[{ "node": "Wait: 90 min (Step 2 — SMS)", "type": "main", "index": 0 }]] },
+    "Postmark: Cart Recovery Email Step 1 (Global)": { "main": [[{ "node": "Wait: 90 min (Step 2 — SMS)", "type": "main", "index": 0 }]] },
+    "Wait: 90 min (Step 2 — SMS)": {
+      "main": [[{ "node": "PostgreSQL: Check Order (Pre-SMS)", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Check Order (Pre-SMS)": {
+      "main": [[{ "node": "IF: Not Converted Pre-SMS?", "type": "main", "index": 0 }]]
+    },
+    "IF: Not Converted Pre-SMS?": {
+      "main": [
+        [{ "node": "PostgreSQL: Get Phone for SMS", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "PostgreSQL: Get Phone for SMS": {
+      "main": [[{ "node": "IF: Phone Available?", "type": "main", "index": 0 }]]
+    },
+    "IF: Phone Available?": {
+      "main": [
+        [{ "node": "IF: RU SMS Step 2?", "type": "main", "index": 0 }],
+        [{ "node": "Wait: 4h (Step 3 — Messenger)", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF: RU SMS Step 2?": {
+      "main": [
+        [{ "node": "SMS.ru: Cart Recovery SMS (RU)", "type": "main", "index": 0 }],
+        [{ "node": "Twilio: Cart Recovery SMS (Global)", "type": "main", "index": 0 }]
+      ]
+    },
+    "SMS.ru: Cart Recovery SMS (RU)":   { "main": [[{ "node": "Wait: 4h (Step 3 — Messenger)", "type": "main", "index": 0 }]] },
+    "Twilio: Cart Recovery SMS (Global)": { "main": [[{ "node": "Wait: 4h (Step 3 — Messenger)", "type": "main", "index": 0 }]] },
+    "Wait: 4h (Step 3 — Messenger)": {
+      "main": [[{ "node": "PostgreSQL: Check Order (Pre-Messenger)", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Check Order (Pre-Messenger)": {
+      "main": [[{ "node": "IF: Not Converted Pre-Messenger?", "type": "main", "index": 0 }]]
+    },
+    "IF: Not Converted Pre-Messenger?": {
+      "main": [
+        [{ "node": "PostgreSQL: Get Messenger Channels", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "PostgreSQL: Get Messenger Channels": {
+      "main": [[{ "node": "Code: Check WhatsApp Session Window", "type": "main", "index": 0 }]]
+    },
+    "Code: Check WhatsApp Session Window": {
+      "main": [[{ "node": "IF: RU Messenger?", "type": "main", "index": 0 }]]
+    },
+    "IF: RU Messenger?": {
+      "main": [
+        [{ "node": "IF: WA Session Active (RU)?", "type": "main", "index": 0 }],
+        [{ "node": "IF: WA Session Active (Global)?", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF: WA Session Active (RU)?": {
+      "main": [
+        [{ "node": "Wazzup24: Free-form WA Cart Recovery (RU, Session Active)", "type": "main", "index": 0 }],
+        [{ "node": "Wazzup24: Template WA Cart Recovery (RU, Cold)", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF: WA Session Active (Global)?": {
+      "main": [
+        [{ "node": "Twilio WA: Free-form Cart Recovery (Global, Session Active)", "type": "main", "index": 0 }],
+        [{ "node": "Twilio WA: Template Cart Recovery (Global, Cold)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Wazzup24: Free-form WA Cart Recovery (RU, Session Active)":  { "main": [[{ "node": "PostgreSQL: Log Cascade Complete", "type": "main", "index": 0 }]] },
+    "Wazzup24: Template WA Cart Recovery (RU, Cold)":             { "main": [[{ "node": "PostgreSQL: Log Cascade Complete", "type": "main", "index": 0 }]] },
+    "Twilio WA: Free-form Cart Recovery (Global, Session Active)":{ "main": [[{ "node": "PostgreSQL: Log Cascade Complete", "type": "main", "index": 0 }]] },
+    "Twilio WA: Template Cart Recovery (Global, Cold)":           { "main": [[{ "node": "PostgreSQL: Log Cascade Complete", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": ["cart-recovery", "abandoned-cart", "sms", "whatsapp", "cascade", "dual-track", "category-09"],
+  "meta": {
+    "description": "Abandoned cart cascade: Email (30min) → SMS (2h) → WhatsApp/Telegram (6h). Dual-track RU/Global. WhatsApp 24h session window handled: free-form if active, template if cold.",
+    "version": "1.0.0",
+    "impl": "impl-1"
+  }
+}

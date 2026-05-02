@@ -1,0 +1,266 @@
+{
+  "name": "Analytics — 3. Anomaly Alerting (EWMA → Slack + Telegram)",
+  "active": true,
+  "id": "alerting-wf-003",
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule — every 30 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "url": "=http://{{ $env.CLICKHOUSE_HOST }}:{{ $env.CLICKHOUSE_PORT }}/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-ClickHouse-User",
+              "value": "={{ $env.CLICKHOUSE_USER }}"
+            },
+            {
+              "name": "X-ClickHouse-Key",
+              "value": "={{ $env.CLICKHOUSE_PASSWORD }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "=SELECT\n  market,\n  platform,\n  sumIf(event_count, event_ts >= now() - INTERVAL 1 HOUR) AS current_1h,\n  sumIf(event_count, event_ts >= now() - INTERVAL 2 HOUR AND event_ts < now() - INTERVAL 1 HOUR) AS prev_1h,\n  sumIf(event_count, event_ts >= now() - INTERVAL 24 HOUR) AS current_24h,\n  sumIf(event_count, event_ts >= now() - INTERVAL 168 HOUR AND event_ts < now() - INTERVAL 24 HOUR) AS prev_7d_avg_per_day\nFROM {{ $env.CLICKHOUSE_DB }}.events\nWHERE event_ts >= now() - INTERVAL 8 DAY\nGROUP BY market, platform\nFORMAT JSON"
+            }
+          ]
+        },
+        "options": { "timeout": 15000 }
+      },
+      "id": "query-ch-metrics",
+      "name": "ClickHouse — Query Recent Metrics",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "url": "=http://{{ $env.CLICKHOUSE_HOST }}:{{ $env.CLICKHOUSE_PORT }}/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-ClickHouse-User",
+              "value": "={{ $env.CLICKHOUSE_USER }}"
+            },
+            {
+              "name": "X-ClickHouse-Key",
+              "value": "={{ $env.CLICKHOUSE_PASSWORD }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "=SELECT\n  market,\n  platform,\n  toDate(event_ts) AS day,\n  sum(event_count) AS daily_events,\n  sum(conversions) AS daily_conversions,\n  sum(revenue) AS daily_revenue\nFROM {{ $env.CLICKHOUSE_DB }}.events\nWHERE event_ts >= now() - INTERVAL 14 DAY\nGROUP BY market, platform, day\nORDER BY market, platform, day\nFORMAT JSON"
+            }
+          ]
+        },
+        "options": { "timeout": 15000 }
+      },
+      "id": "query-ch-baseline",
+      "name": "ClickHouse — 14-Day Baseline",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// EWMA-based anomaly detection\n// Merges current metrics + 14-day baseline, runs EWMA, checks thresholds\n// Calls the anomaly-detector logic inline (mirrors ai-scripts/anomaly-detector.ts)\n\nconst alpha = parseFloat(process.env.EWMA_ALPHA || '0.3');\nconst thresholdPct = parseFloat(process.env.ANOMALY_THRESHOLD_PCT || '20') / 100;\nconst minCount = parseFloat(process.env.ANOMALY_MIN_COUNT || '50');\n\nconst currentData = $('ClickHouse — Query Recent Metrics').first().json.data || [];\nconst baselineData = $('ClickHouse — 14-Day Baseline').first().json.data || [];\n\n// Build EWMA baselines per market+platform\nconst ewmaMap = {};\nconst sortedBaseline = [...baselineData].sort((a, b) => a.day > b.day ? 1 : -1);\n\nfor (const row of sortedBaseline) {\n  const key = `${row.market}:${row.platform}`;\n  if (!ewmaMap[key]) {\n    ewmaMap[key] = { ewma_events: parseFloat(row.daily_events), ewma_conversions: parseFloat(row.daily_conversions) };\n  } else {\n    ewmaMap[key].ewma_events = alpha * parseFloat(row.daily_events) + (1 - alpha) * ewmaMap[key].ewma_events;\n    ewmaMap[key].ewma_conversions = alpha * parseFloat(row.daily_conversions) + (1 - alpha) * ewmaMap[key].ewma_conversions;\n  }\n}\n\n// Scale EWMA daily to 1h window\nconst anomalies = [];\nfor (const row of currentData) {\n  const key = `${row.market}:${row.platform}`;\n  const baseline = ewmaMap[key];\n  if (!baseline) continue;\n\n  const current1h = parseFloat(row.current_1h || 0);\n  const prev1h = parseFloat(row.prev_1h || 0);\n  const ewmaHourly = baseline.ewma_events / 24;\n\n  if (current1h < minCount && prev1h < minCount) continue; // skip low traffic\n\n  // Check drop vs EWMA\n  if (ewmaHourly > minCount && current1h < ewmaHourly * (1 - thresholdPct)) {\n    const dropPct = Math.round((1 - current1h / ewmaHourly) * 100);\n    anomalies.push({\n      type: 'event_drop',\n      market: row.market,\n      platform: row.platform,\n      current_1h: current1h,\n      ewma_baseline_1h: Math.round(ewmaHourly),\n      drop_pct: dropPct,\n      severity: dropPct >= 50 ? 'critical' : 'warning'\n    });\n  }\n\n  // Check spike vs EWMA (2x)\n  if (ewmaHourly > minCount && current1h > ewmaHourly * 2) {\n    const spikePct = Math.round((current1h / ewmaHourly - 1) * 100);\n    anomalies.push({\n      type: 'event_spike',\n      market: row.market,\n      platform: row.platform,\n      current_1h: current1h,\n      ewma_baseline_1h: Math.round(ewmaHourly),\n      spike_pct: spikePct,\n      severity: 'info'\n    });\n  }\n}\n\nreturn [{\n  json: {\n    anomalies,\n    has_anomalies: anomalies.length > 0,\n    has_critical: anomalies.some(a => a.severity === 'critical'),\n    checked_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "run-anomaly-detection",
+      "name": "Run EWMA Anomaly Detection",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 390]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-anomalies",
+              "leftValue": "={{ $json.has_anomalies }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-anomalies",
+      "name": "Any anomalies?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 390]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Format Slack message blocks for anomaly alert\nconst { anomalies, checked_at } = $input.first().json;\n\nconst emojiMap = { critical: ':red_circle:', warning: ':large_yellow_circle:', info: ':large_blue_circle:' };\nconst typeLabel = { event_drop: 'Event Drop', event_spike: 'Spike Detected' };\n\nconst marketEmoji = { ru: ':ru:', global: ':globe_with_meridians:' };\nconst platformLabel = { ga4: 'GA4', yandex_metrica: 'Яндекс.Метрика', combined: 'Combined' };\n\nconst criticalCount = anomalies.filter(a => a.severity === 'critical').length;\nconst headerText = criticalCount > 0\n  ? `:rotating_light: *Analytics Alert — ${criticalCount} CRITICAL anomaly detected*`\n  : `:warning: *Analytics Alert — ${anomalies.length} anomaly detected*`;\n\nconst blocks = [\n  {\n    type: 'header',\n    text: { type: 'plain_text', text: criticalCount > 0 ? '🚨 Analytics: Critical Anomaly' : '⚠️ Analytics: Anomaly Detected' }\n  },\n  {\n    type: 'section',\n    text: { type: 'mrkdwn', text: headerText }\n  },\n  { type: 'divider' }\n];\n\nfor (const a of anomalies) {\n  const emoji = emojiMap[a.severity] || ':white_circle:';\n  const mktEmoji = marketEmoji[a.market] || ':earth_globe:';\n  const platform = platformLabel[a.platform] || a.platform;\n  \n  let detail = '';\n  if (a.type === 'event_drop') {\n    detail = `Current 1h: *${a.current_1h}* events | Baseline: *${a.ewma_baseline_1h}* | Drop: *${a.drop_pct}%*`;\n  } else {\n    detail = `Current 1h: *${a.current_1h}* events | Baseline: *${a.ewma_baseline_1h}* | Spike: *+${a.spike_pct}%*`;\n  }\n  \n  blocks.push({\n    type: 'section',\n    text: {\n      type: 'mrkdwn',\n      text: `${emoji} ${mktEmoji} *${typeLabel[a.type] || a.type}* — ${platform}\\n${detail}`\n    }\n  });\n}\n\nblocks.push({\n  type: 'context',\n  elements: [{ type: 'mrkdwn', text: `Checked at ${checked_at} | <http://localhost:3000|Open Grafana>` }]\n});\n\nreturn [{ json: { blocks, text: headerText } }];"
+      },
+      "id": "format-slack-message",
+      "name": "Format Slack Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Format Telegram message (Markdown)\nconst { anomalies, checked_at } = $('run-anomaly-detection').first().json;\n\nconst criticalCount = anomalies.filter(a => a.severity === 'critical').length;\nconst header = criticalCount > 0\n  ? `🚨 *Analytics CRITICAL Alert*`\n  : `⚠️ *Analytics Warning*`;\n\nlet lines = [header, ''];\n\nfor (const a of anomalies) {\n  const mkt = a.market === 'ru' ? '🇷🇺' : '🌍';\n  const sev = a.severity === 'critical' ? '🔴' : a.severity === 'warning' ? '🟡' : '🔵';\n  const plat = a.platform === 'yandex_metrica' ? 'YM' : 'GA4';\n  \n  if (a.type === 'event_drop') {\n    lines.push(`${sev} ${mkt} ${plat} — Drop ${a.drop_pct}%`);\n    lines.push(`  Current: ${a.current_1h} | Baseline: ${a.ewma_baseline_1h}`);\n  } else {\n    lines.push(`${sev} ${mkt} ${plat} — Spike +${a.spike_pct}%`);\n    lines.push(`  Current: ${a.current_1h} | Baseline: ${a.ewma_baseline_1h}`);\n  }\n  lines.push('');\n}\n\nlines.push(`🕐 ${checked_at.substring(0, 19)} UTC`);\n\nreturn [{ json: { telegram_text: lines.join('\\n') } }];"
+      },
+      "id": "format-telegram-message",
+      "name": "Format Telegram Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 480]
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ blocks: $json.blocks, text: $json.text }) }}",
+        "options": { "timeout": 10000, "response": { "response": { "neverError": true } } }
+      },
+      "id": "send-slack",
+      "name": "POST → Slack Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: $('format-telegram-message').first().json.telegram_text, parse_mode: 'Markdown' }) }}",
+        "options": { "timeout": 10000, "response": { "response": { "neverError": true } } }
+      },
+      "id": "send-telegram",
+      "name": "POST → Telegram Bot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 480]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=INSERT INTO audit_log (event_type, event_data, created_at) VALUES ('anomaly_check', '{{ JSON.stringify($('run-anomaly-detection').first().json) }}', NOW())",
+        "options": {}
+      },
+      "id": "log-to-pg",
+      "name": "PG — Log Anomaly Check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1580, 390],
+      "credentials": {
+        "postgres": {
+          "id": "postgres-analytics-creds",
+          "name": "Analytics PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule — every 30 min": {
+      "main": [
+        [
+          { "node": "ClickHouse — Query Recent Metrics", "type": "main", "index": 0 },
+          { "node": "ClickHouse — 14-Day Baseline", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "ClickHouse — Query Recent Metrics": {
+      "main": [
+        [{ "node": "Run EWMA Anomaly Detection", "type": "main", "index": 0 }]
+      ]
+    },
+    "ClickHouse — 14-Day Baseline": {
+      "main": [
+        [{ "node": "Run EWMA Anomaly Detection", "type": "main", "index": 1 }]
+      ]
+    },
+    "Run EWMA Anomaly Detection": {
+      "main": [
+        [{ "node": "Any anomalies?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Any anomalies?": {
+      "main": [
+        [
+          { "node": "Format Slack Alert", "type": "main", "index": 0 },
+          { "node": "Format Telegram Alert", "type": "main", "index": 0 }
+        ],
+        [{ "node": "PG — Log Anomaly Check", "type": "main", "index": 0 }]
+      ]
+    },
+    "Format Slack Alert": {
+      "main": [
+        [{ "node": "POST → Slack Webhook", "type": "main", "index": 0 }]
+      ]
+    },
+    "Format Telegram Alert": {
+      "main": [
+        [{ "node": "POST → Telegram Bot", "type": "main", "index": 0 }]
+      ]
+    },
+    "POST → Slack Webhook": {
+      "main": [
+        [{ "node": "PG — Log Anomaly Check", "type": "main", "index": 0 }]
+      ]
+    },
+    "POST → Telegram Bot": {
+      "main": [
+        [{ "node": "PG — Log Anomaly Check", "type": "main", "index": 1 }]
+      ]
+    }
+  }
+}

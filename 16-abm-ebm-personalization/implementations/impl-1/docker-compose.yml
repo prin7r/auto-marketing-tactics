@@ -1,0 +1,235 @@
+version: "3.8"
+
+# ABM / EBM / Personalization Stack — n8n + GrowthBook OSS + Metabase + Mutiny stub
+# Target: B2B SaaS mid-market, $500–$5,000/mo tier
+# Recommended host: Hetzner CX32 (4 vCPU, 8 GB RAM, ~$25/mo, 2026)
+# RU alternative: Yandex.Cloud VM s3-c4-m8 (~₽2,800/mo) or Selectel Cloud
+
+services:
+
+  # ─── n8n Workflow Engine ─────────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:1.42.1
+    container_name: abm-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      # Core
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-https}
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=UTC
+      - TZ=UTC
+      # Postgres backend
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-abmdb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-abm}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      # Queue mode (redis)
+      - EXECUTIONS_MODE=queue
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+      # ABM / HubSpot
+      - HUBSPOT_ACCESS_TOKEN=${HUBSPOT_ACCESS_TOKEN}
+      - HUBSPOT_PORTAL_ID=${HUBSPOT_PORTAL_ID}
+      # LinkedIn
+      - LINKEDIN_ACCESS_TOKEN=${LINKEDIN_ACCESS_TOKEN}
+      - LINKEDIN_AD_ACCOUNT_ID=${LINKEDIN_AD_ACCOUNT_ID}
+      # Clearbit
+      - CLEARBIT_API_KEY=${CLEARBIT_API_KEY}
+      # Statsig
+      - STATSIG_SERVER_SDK_KEY=${STATSIG_SERVER_SDK_KEY}
+      - STATSIG_CONSOLE_API_KEY=${STATSIG_CONSOLE_API_KEY}
+      # GrowthBook
+      - GROWTHBOOK_API_KEY=${GROWTHBOOK_API_KEY}
+      - GROWTHBOOK_API_URL=http://growthbook:3100
+      # Mutiny
+      - MUTINY_API_KEY=${MUTINY_API_KEY}
+      - MUTINY_WORKSPACE_ID=${MUTINY_WORKSPACE_ID}
+      # Anthropic (variant-generator + segment-scorer)
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # Sendoso (Tier 1 direct mail)
+      - SENDOSO_API_KEY=${SENDOSO_API_KEY}
+      # Segment CDP
+      - SEGMENT_WRITE_KEY=${SEGMENT_WRITE_KEY}
+      - SEGMENT_PERSONAS_API_TOKEN=${SEGMENT_PERSONAS_API_TOKEN}
+      # Slack alerts
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL}
+      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+      - SLACK_ABM_CHANNEL=${SLACK_ABM_CHANNEL:-#abm-ops}
+      - SLACK_EXPERIMENTS_CHANNEL=${SLACK_EXPERIMENTS_CHANNEL:-#experiments}
+      # Postmark (email sequences)
+      - POSTMARK_SERVER_TOKEN=${POSTMARK_SERVER_TOKEN}
+      - POSTMARK_FROM_EMAIL=${POSTMARK_FROM_EMAIL}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n-workflows:/workflows:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - abm-net
+
+  # ─── n8n Worker (queue mode) ─────────────────────────────────────────────────
+  n8n-worker:
+    image: n8nio/n8n:1.42.1
+    container_name: abm-n8n-worker
+    restart: unless-stopped
+    command: worker
+    environment:
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-abmdb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-abm}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      - EXECUTIONS_MODE=queue
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+    depends_on:
+      - n8n
+      - redis
+      - postgres
+    networks:
+      - abm-net
+
+  # ─── PostgreSQL 16 ───────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: abm-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-abm}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB:-abmdb}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/02-views.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-abm} -d ${POSTGRES_DB:-abmdb}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - abm-net
+
+  # ─── Redis 7 ─────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: abm-redis
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD} --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - abm-net
+
+  # ─── GrowthBook OSS ──────────────────────────────────────────────────────────
+  # Google Optimize sunset September 30 2023 — GrowthBook is the successor.
+  # Self-hosted: $0 licensing. Bayesian A/B + feature flags + warehouse-native metrics.
+  growthbook:
+    image: growthbook/growthbook:latest
+    container_name: abm-growthbook
+    restart: unless-stopped
+    ports:
+      - "3100:3100"
+      - "3101:3101"
+    environment:
+      - MONGODB_URI=mongodb://mongo:27017/growthbook
+      - APP_ORIGIN=${GROWTHBOOK_APP_ORIGIN:-http://localhost:3100}
+      - API_HOST=${GROWTHBOOK_API_HOST:-http://localhost:3100}
+      - NODE_ENV=production
+      - SECRET_KEY=${GROWTHBOOK_SECRET_KEY}
+      - ENCRYPTION_KEY=${GROWTHBOOK_ENCRYPTION_KEY}
+      # Postgres datasource for warehouse-native metrics
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-abmdb}
+      - POSTGRES_USER=${POSTGRES_USER:-abm}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    depends_on:
+      - mongo
+    networks:
+      - abm-net
+
+  # ─── MongoDB (GrowthBook meta store) ─────────────────────────────────────────
+  mongo:
+    image: mongo:6
+    container_name: abm-mongo
+    restart: unless-stopped
+    environment:
+      - MONGO_INITDB_DATABASE=growthbook
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - abm-net
+
+  # ─── Metabase (BI dashboards) ────────────────────────────────────────────────
+  metabase:
+    image: metabase/metabase:v0.49.10
+    container_name: abm-metabase
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - MB_DB_TYPE=postgres
+      - MB_DB_HOST=postgres
+      - MB_DB_PORT=5432
+      - MB_DB_DBNAME=${POSTGRES_DB:-abmdb}
+      - MB_DB_USER=${POSTGRES_USER:-abm}
+      - MB_DB_PASS=${POSTGRES_PASSWORD}
+      - MB_SITE_URL=${METABASE_SITE_URL:-http://localhost:3000}
+      - MB_ADMIN_EMAIL=${METABASE_ADMIN_EMAIL}
+      - JAVA_OPTS=-Xmx1g
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - abm-net
+
+  # ─── Mutiny Stub (config-only) ───────────────────────────────────────────────
+  # Mutiny itself is a SaaS at https://app.mutinyhq.com ($1,000–$2,000/mo Growth, 2026).
+  # This stub provides a lightweight local proxy + config validator used by
+  # workflow-3-site-personalization.json for segment routing decisions in dev/staging.
+  # In production, n8n calls the real Mutiny API directly via MUTINY_API_KEY.
+  mutiny-stub:
+    image: nginx:1.25-alpine
+    container_name: abm-mutiny-stub
+    restart: unless-stopped
+    ports:
+      - "8090:80"
+    volumes:
+      - ./mutiny-stub-config:/etc/nginx/conf.d:ro
+    networks:
+      - abm-net
+    profiles:
+      - dev   # only starts in dev profile: docker compose --profile dev up
+
+volumes:
+  n8n_data:
+  postgres_data:
+  redis_data:
+  mongo_data:
+
+networks:
+  abm-net:
+    driver: bridge

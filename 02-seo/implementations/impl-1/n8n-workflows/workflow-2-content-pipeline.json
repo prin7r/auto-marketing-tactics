@@ -1,0 +1,430 @@
+{
+  "name": "SEO — 2. Content Pipeline (Brief → Claude → SurferSEO → Text.ru → Notion)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "seo-content-brief",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook — New Brief Request",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "seo-content-brief"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [1],
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-weekly-content",
+      "name": "Schedule — Monday 09:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, keyword, market, language, target_url, cluster_id FROM keywords WHERE status = 'briefing_queued' ORDER BY search_volume DESC LIMIT 3",
+        "options": {}
+      },
+      "id": "fetch-queued-keywords",
+      "name": "Fetch Queued Keywords (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 500],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge webhook payload with scheduled keywords\nconst webhookItem = $('Webhook — New Brief Request').all();\nconst scheduledItems = $('Fetch Queued Keywords (Postgres)').all();\n\nconst merged = [];\n\nif (webhookItem.length > 0) {\n  const body = webhookItem[0].json.body || webhookItem[0].json;\n  merged.push({\n    json: {\n      keyword: body.keyword,\n      market: body.market || 'global',\n      language: body.language || 'en',\n      target_url: body.target_url || null,\n      cluster_id: body.cluster_id || null,\n      source: 'webhook'\n    }\n  });\n}\n\nfor (const item of scheduledItems) {\n  merged.push({ json: { ...item.json, source: 'scheduled' } });\n}\n\nreturn merged.length ? merged : [{ json: { _skip: true } }];"
+      },
+      "id": "merge-inputs",
+      "name": "Merge Webhook + Scheduled",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "not-skip",
+              "leftValue": "={{ $json._skip }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "notEquals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "skip-check",
+      "name": "Skip If Empty?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 400]
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-6",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Generate a detailed SEO content brief for the following keyword.\n\nKeyword: {{ $json.keyword }}\nMarket: {{ $json.market }}\nLanguage: {{ $json.language }}\nTarget URL (if refresh): {{ $json.target_url || 'new page' }}\n\nReturn a JSON object with:\n- title: proposed H1 title\n- meta_description: 150-160 char meta description\n- outline: array of H2/H3 sections with brief bullet notes per section\n- word_count_target: integer\n- primary_keyword: string\n- secondary_keywords: array of 5-8 related keywords\n- search_intent: 'informational' | 'commercial' | 'transactional' | 'navigational'\n- content_angle: unique angle / hook for this piece\n- competitors_to_beat: 3 SERP competitor titles to outperform (placeholder if unknown)\n- internal_link_targets: 2-3 existing pages to link from (placeholder)\n- schema_types: array of recommended Schema.org types\n\nFor Russian (language=ru): write the entire brief in Russian, use Yandex behavioral signals guidance (dwell time, scroll depth).\nFor English (language=en): optimize for Google E-E-A-T and GEO/AEO answer-first structure."
+            }
+          ]
+        }
+      },
+      "id": "claude-generate-brief",
+      "name": "Claude Sonnet 4.6 — Generate Brief",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.2,
+      "position": [1120, 300],
+      "credentials": {
+        "anthropicApi": { "id": "anthropic-creds", "name": "Anthropic API" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.text || $json.content || '';\nlet brief;\ntry {\n  brief = JSON.parse(raw.replace(/^```json\\n?|```$/g, '').trim());\n} catch (e) {\n  brief = { title: $('Skip If Empty?').first().json.keyword, raw_text: raw, parse_error: e.message };\n}\n\nconst input = $('Skip If Empty?').first().json;\nreturn [{ json: { ...input, brief } }];"
+      },
+      "id": "parse-brief",
+      "name": "Parse Brief JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "is-english",
+              "leftValue": "={{ $json.language }}",
+              "rightValue": "en",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "lang-split",
+      "name": "Language Split (EN vs RU)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://api.surferseo.com/v2/content-editor/briefs",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer {{ $env.SURFER_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "keyword", "value": "={{ $json.brief.primary_keyword || $json.keyword }}" },
+            { "name": "language", "value": "en" },
+            { "name": "country", "value": "us" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "surferseo-brief",
+      "name": "SurferSEO — Create Content Brief",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 180],
+      "notes": "TODO: verify SurferSEO v2 endpoint path at https://surferseo.com/api"
+    },
+    {
+      "parameters": {
+        "url": "https://api.text.ru/post",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/x-www-form-urlencoded" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "text", "value": "={{ $json.brief.title + ' ' + ($json.brief.outline || []).map(s => s.heading || '').join(' ') }}" },
+            { "name": "userkey", "value": "={{ $env.TEXTRU_API_KEY }}" },
+            { "name": "visible", "value": "0" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "textru-submit",
+      "name": "Text.ru — Submit for Uniqueness Check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 420],
+      "notes": "Async: submits text, returns uid; poll /post with uid to get result"
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "seconds"
+      },
+      "id": "wait-textru",
+      "name": "Wait 30s (Text.ru processing)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [2000, 420]
+    },
+    {
+      "parameters": {
+        "url": "https://api.text.ru/post",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/x-www-form-urlencoded" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "uid", "value": "={{ $json.text_uid }}" },
+            { "name": "userkey", "value": "={{ $env.TEXTRU_API_KEY }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "textru-poll",
+      "name": "Text.ru — Poll Result",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2220, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "const surfer = $('SurferSEO — Create Content Brief').first()?.json || {};\nconst textru = $('Text.ru — Poll Result').first()?.json || {};\nconst inputData = $('Parse Brief JSON').first().json;\n\nconst uniqueness = parseFloat(textru.unique || '100');\nconst surferBriefId = surfer.id || surfer.brief_id || null;\n\nreturn [{ json: {\n  ...inputData,\n  surfer_brief_id: surferBriefId,\n  surfer_url: surfer.editor_url || null,\n  textru_uniqueness: uniqueness,\n  textru_pass: uniqueness >= 85,\n  ready_for_review: uniqueness >= 85\n} }];"
+      },
+      "id": "merge-scores",
+      "name": "Merge SurferSEO + Text.ru Scores",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2440, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO content_briefs (keyword, market, language, brief_json, surfer_brief_id, textru_uniqueness, status, created_at) VALUES ('{{ $json.keyword }}', '{{ $json.market }}', '{{ $json.language }}', '{{ JSON.stringify($json.brief) }}'::jsonb, '{{ $json.surfer_brief_id }}', {{ $json.textru_uniqueness }}, '{{ $json.ready_for_review ? \"review_queue\" : \"low_uniqueness\" }}', NOW()) RETURNING id",
+        "options": {}
+      },
+      "id": "insert-brief",
+      "name": "Insert content_brief (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2660, 300],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "databasePage",
+        "operation": "create",
+        "databaseId": "={{ $env.NOTION_CONTENT_DB_ID }}",
+        "title": "={{ $json.brief.title || $json.keyword }}",
+        "propertiesUi": {
+          "propertyValues": [
+            { "key": "Status", "type": "select", "selectValue": "Review Queue" },
+            { "key": "Language", "type": "select", "selectValue": "={{ $json.language.toUpperCase() }}" },
+            { "key": "Market", "type": "select", "selectValue": "={{ $json.market }}" },
+            { "key": "Keyword", "type": "richText", "textContent": "={{ $json.keyword }}" },
+            { "key": "SurferSEO Brief", "type": "url", "urlValue": "={{ $json.surfer_url || '' }}" },
+            { "key": "Uniqueness %", "type": "number", "numberValue": "={{ $json.textru_uniqueness }}" },
+            { "key": "Word Count Target", "type": "number", "numberValue": "={{ $json.brief.word_count_target || 1500 }}" }
+          ]
+        }
+      },
+      "id": "notion-create-page",
+      "name": "Notion — Add to Review Queue",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [2880, 300],
+      "credentials": {
+        "notionApi": { "id": "notion-creds", "name": "Notion API" }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "message",
+        "operation": "post",
+        "channel": "={{ $env.SLACK_SEO_TECH_CHANNEL }}",
+        "text": "*New content brief ready for review* :pencil:\n\n*Keyword:* {{ $json.keyword }}\n*Language:* {{ $json.language.toUpperCase() }}\n*Market:* {{ $json.market }}\n*Uniqueness:* {{ $json.textru_uniqueness }}%\n*SurferSEO:* {{ $json.surfer_url || 'N/A' }}\n\nAdded to Notion review queue.",
+        "otherOptions": {}
+      },
+      "id": "slack-brief-ready",
+      "name": "Slack — Brief Ready Notification",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [3100, 300],
+      "credentials": {
+        "slackOAuth2Api": { "id": "slack-creds", "name": "Slack OAuth2" }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "seo-publish-hook",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "publish-hook",
+      "name": "Webhook — Publish Approved Article",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 700],
+      "webhookId": "seo-publish-hook",
+      "notes": "Called from Notion automation when status changes to Approved"
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.WORDPRESS_URL }}/wp-json/wp/v2/posts",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ title: $json.body.title, content: $json.body.content, status: 'draft', meta: { yoast_wpseo_title: $json.body.seo_title, yoast_wpseo_metadesc: $json.body.meta_description }, lang: $json.body.language }) }}",
+        "options": {}
+      },
+      "id": "wordpress-post",
+      "name": "WordPress — Create Draft Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 700]
+    },
+    {
+      "parameters": {
+        "url": "https://api.indexnow.org/IndexNow",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"host\": \"{{ $env.TARGET_DOMAIN.replace('https://', '') }}\", \"key\": \"{{ $env.INDEXNOW_KEY }}\", \"urlList\": [\"{{ $json.link }}\"] }",
+        "options": {}
+      },
+      "id": "indexnow-ping",
+      "name": "IndexNow Ping (Yandex + Google)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 700]
+    }
+  ],
+  "connections": {
+    "Webhook — New Brief Request": {
+      "main": [[{ "node": "Merge Webhook + Scheduled", "type": "main", "index": 0 }]]
+    },
+    "Schedule — Monday 09:00 UTC": {
+      "main": [[{ "node": "Fetch Queued Keywords (Postgres)", "type": "main", "index": 0 }]]
+    },
+    "Fetch Queued Keywords (Postgres)": {
+      "main": [[{ "node": "Merge Webhook + Scheduled", "type": "main", "index": 0 }]]
+    },
+    "Merge Webhook + Scheduled": {
+      "main": [[{ "node": "Skip If Empty?", "type": "main", "index": 0 }]]
+    },
+    "Skip If Empty?": {
+      "main": [
+        [{ "node": "Claude Sonnet 4.6 — Generate Brief", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Claude Sonnet 4.6 — Generate Brief": {
+      "main": [[{ "node": "Parse Brief JSON", "type": "main", "index": 0 }]]
+    },
+    "Parse Brief JSON": {
+      "main": [[{ "node": "Language Split (EN vs RU)", "type": "main", "index": 0 }]]
+    },
+    "Language Split (EN vs RU)": {
+      "main": [
+        [{ "node": "SurferSEO — Create Content Brief", "type": "main", "index": 0 }],
+        [{ "node": "Text.ru — Submit for Uniqueness Check", "type": "main", "index": 0 }]
+      ]
+    },
+    "SurferSEO — Create Content Brief": {
+      "main": [[{ "node": "Merge SurferSEO + Text.ru Scores", "type": "main", "index": 0 }]]
+    },
+    "Text.ru — Submit for Uniqueness Check": {
+      "main": [[{ "node": "Wait 30s (Text.ru processing)", "type": "main", "index": 0 }]]
+    },
+    "Wait 30s (Text.ru processing)": {
+      "main": [[{ "node": "Text.ru — Poll Result", "type": "main", "index": 0 }]]
+    },
+    "Text.ru — Poll Result": {
+      "main": [[{ "node": "Merge SurferSEO + Text.ru Scores", "type": "main", "index": 0 }]]
+    },
+    "Merge SurferSEO + Text.ru Scores": {
+      "main": [[{ "node": "Insert content_brief (Postgres)", "type": "main", "index": 0 }]]
+    },
+    "Insert content_brief (Postgres)": {
+      "main": [[{ "node": "Notion — Add to Review Queue", "type": "main", "index": 0 }]]
+    },
+    "Notion — Add to Review Queue": {
+      "main": [[{ "node": "Slack — Brief Ready Notification", "type": "main", "index": 0 }]]
+    },
+    "Webhook — Publish Approved Article": {
+      "main": [[{ "node": "WordPress — Create Draft Post", "type": "main", "index": 0 }]]
+    },
+    "WordPress — Create Draft Post": {
+      "main": [[{ "node": "IndexNow Ping (Yandex + Google)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true
+  },
+  "staticData": {},
+  "tags": ["seo", "content", "claude", "surferseo", "textru"],
+  "versionId": "1.0.0",
+  "meta": {
+    "templateId": "seo-impl-1-workflow-2",
+    "instanceId": "local"
+  }
+}

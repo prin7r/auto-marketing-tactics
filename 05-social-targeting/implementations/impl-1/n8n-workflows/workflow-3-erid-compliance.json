@@ -1,0 +1,481 @@
+{
+  "name": "Workflow 3 — ERID Compliance: Auto-Register RU Creatives with ОРД + Inject Token",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "erid-register",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-creative-webhook",
+      "name": "Webhook — New RU Creative Approved",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "notes": "Triggered when a new RU ad creative is approved. Payload: {creative_id, ad_name, ad_text, ad_format, platform (vk|telegram), placement_url, advertiser_inn}. Call this webhook from your creative approval workflow."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({status: 'received', creative_id: $json.creative_id}) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "node-webhook-ack",
+      "name": "Respond 202 — Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [460, 160],
+      "notes": "Returns 202 Accepted immediately; ERID registration continues asynchronously."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate incoming creative payload for ERID registration\nconst item = $input.first().json;\nconst required = ['creative_id', 'ad_name', 'ad_text', 'platform', 'advertiser_inn'];\n\nfor (const field of required) {\n  if (!item[field]) {\n    throw new Error(`[ERID_DEBUG] Missing required field: ${field}`);\n  }\n}\n\nconst allowedPlatforms = ['vk', 'telegram', 'instagram', 'ok'];\nif (!allowedPlatforms.includes(item.platform)) {\n  throw new Error(`[ERID_DEBUG] Unknown platform: ${item.platform}. Allowed: ${allowedPlatforms.join(', ')}`);\n}\n\n// Validate INN format (10 or 12 digits)\nconst inn = item.advertiser_inn.toString().replace(/\\s/g, '');\nif (!/^\\d{10}(\\d{2})?$/.test(inn)) {\n  throw new Error(`[ERID_DEBUG] Invalid INN format: ${inn}. Must be 10 or 12 digits.`);\n}\n\n// Map platform to ОРД contract type\nconst platformToContractType = {\n  vk: 'VK_REKLAMA',\n  telegram: 'TELEGRAM_ADS',\n  instagram: 'INSTAGRAM', // Meta RF ban note: Instagram is blocked in RF — this path for non-RF use only\n  ok: 'ODNOKLASSNIKI'\n};\n\nreturn [{\n  json: {\n    creative_id: item.creative_id,\n    ad_name: item.ad_name,\n    ad_text: item.ad_text,\n    ad_format: item.ad_format || 'banner', // banner | video | native | text\n    platform: item.platform,\n    placement_url: item.placement_url || '',\n    advertiser_inn: inn,\n    advertiser_name: item.advertiser_name || $env.ORD_ADVERTISER_NAME,\n    contract_type: platformToContractType[item.platform],\n    // ERID label that will be appended to ad copy\n    erid_label_prefix: 'Реклама. Erid: ',\n    validated_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-validate-creative",
+      "name": "Code — Validate Creative Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 340],
+      "notes": "Validates required fields, INN format, platform whitelist. Tags: [ERID_DEBUG]"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, erid_token, ord_creative_id, status FROM erid_tokens WHERE creative_id = '{{ $json.creative_id }}' AND status = 'active' LIMIT 1;"
+      },
+      "id": "node-check-existing-erid",
+      "name": "Postgres — Check Existing ERID Token",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [680, 340],
+      "notes": "Checks if ERID token already exists for this creative_id to avoid duplicate registration."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-no-existing",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "isEmpty"
+              }
+            }
+          ]
+        }
+      },
+      "id": "node-check-needs-registration",
+      "name": "Filter — Needs New ERID Registration",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [900, 340],
+      "notes": "Only proceed with ОРД registration if no active ERID token exists for this creative."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://ord.vk.com/api/v1/creatives",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.VK_ORD_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"advertiser_inn\": \"{{ $json.advertiser_inn }}\",\n  \"advertiser_name\": \"{{ $json.advertiser_name }}\",\n  \"creative_name\": \"{{ $json.ad_name }}\",\n  \"ad_text\": \"{{ $json.ad_text }}\",\n  \"ad_format\": \"{{ $json.ad_format }}\",\n  \"platform\": \"{{ $json.contract_type }}\",\n  \"placement_url\": \"{{ $json.placement_url }}\",\n  \"targeting_description\": \"D2C e-commerce, Russian audience targeting\"\n}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-register-ord",
+      "name": "VK ОРД API — Register Creative",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 340],
+      "notes": "Registers creative with VK ОРД API. TODO: verify exact endpoint path from VK ОРД docs at ord.vk.com/api. Response should contain ord_creative_id for ERID retrieval."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse ОРД registration response\nconst response = $input.first().json;\n\nif (response.error) {\n  throw new Error(`[ERID_DEBUG] ОРД registration failed: ${JSON.stringify(response.error)}`);\n}\n\n// Extract ОРД creative ID from response\n// TODO: verify exact field names from VK ОРД API response schema\nconst ordCreativeId = response.creative_id || response.id || response.data?.id;\n\nif (!ordCreativeId) {\n  throw new Error(`[ERID_DEBUG] ОРД response missing creative_id: ${JSON.stringify(response)}`);\n}\n\nreturn [{\n  json: {\n    ord_creative_id: ordCreativeId,\n    ord_status: response.status || 'pending',\n    original: $input.first().json\n  }\n}];"
+      },
+      "id": "node-parse-ord-response",
+      "name": "Code — Parse ОРД Registration Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 340],
+      "notes": "Parses VK ОРД registration response. TODO: verify field names once VK ОРД API docs confirmed."
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://ord.vk.com/api/v1/creatives/{{ $json.ord_creative_id }}/erid",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.VK_ORD_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-get-erid-token",
+      "name": "VK ОРД API — Retrieve ERID Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 340],
+      "notes": "Retrieves ERID token for the registered creative. Token format: 2SDnjXXXXXXX. TODO: verify endpoint from VK ОРД API documentation."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Process ERID token and prepare injected ad copy\nconst eridResponse = $input.first().json;\n\n// TODO: verify exact field name for ERID token in VK ОРД response\nconst eridToken = eridResponse.erid || eridResponse.token || eridResponse.data?.erid;\n\nif (!eridToken) {\n  throw new Error(`[ERID_DEBUG] ERID token not found in response: ${JSON.stringify(eridResponse)}`);\n}\n\n// Get original creative data from earlier in the pipeline\nconst creative = $('Code — Validate Creative Payload').first().json;\n\n// Inject ERID label into ad copy\n// Required format per ФЗ-38: \"Реклама. Erid: TOKEN\"\nconst eridLabel = `\\n\\nРеклама. Erid: ${eridToken}`;\nconst injectedAdText = creative.ad_text + eridLabel;\n\n// Validate the injected text doesn't exceed platform limits\nconst platformLimits = {\n  vk: 90,        // VK Реклама text limit (characters, Cyrillic)\n  telegram: 200, // Telegram channel post practical limit\n  ok: 200\n};\n\nconst limit = platformLimits[creative.platform];\nconst textLength = injectedAdText.length;\nconst exceedsLimit = limit && textLength > limit;\n\nif (exceedsLimit) {\n  console.warn(`[ERID_DEBUG] Ad text with ERID label (${textLength} chars) exceeds platform limit (${limit} chars) for ${creative.platform}. Consider shortening the original copy.`);\n}\n\nreturn [{\n  json: {\n    creative_id: creative.creative_id,\n    ad_name: creative.ad_name,\n    platform: creative.platform,\n    erid_token: eridToken,\n    erid_label: `Реклама. Erid: ${eridToken}`,\n    original_ad_text: creative.ad_text,\n    injected_ad_text: injectedAdText,\n    text_length: textLength,\n    exceeds_platform_limit: exceedsLimit,\n    ord_creative_id: $('Code — Parse ОРД Registration Response').first().json.ord_creative_id,\n    advertiser_inn: creative.advertiser_inn,\n    registered_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-inject-erid",
+      "name": "Code — Inject ERID Token into Ad Copy",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 340],
+      "notes": "Appends ERID label to ad copy. Format: 'Реклама. Erid: TOKEN'. Checks platform character limits. Tags: [ERID_DEBUG]"
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "erid_tokens"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "creative_id": "={{ $json.creative_id }}",
+            "ad_name": "={{ $json.ad_name }}",
+            "platform": "={{ $json.platform }}",
+            "erid_token": "={{ $json.erid_token }}",
+            "erid_label": "={{ $json.erid_label }}",
+            "ord_creative_id": "={{ $json.ord_creative_id }}",
+            "original_ad_text": "={{ $json.original_ad_text }}",
+            "injected_ad_text": "={{ $json.injected_ad_text }}",
+            "advertiser_inn": "={{ $json.advertiser_inn }}",
+            "status": "active",
+            "registered_at": "={{ $json.registered_at }}"
+          }
+        }
+      },
+      "id": "node-store-erid",
+      "name": "Postgres — Store ERID Token",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [2000, 340],
+      "notes": "Stores ERID token in erid_tokens table for compliance tracking and monthly reporting."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "=:white_check_mark: *[ERID] Token registered* — {{ $json.ad_name }}\\n\\n*ERID Token:* `{{ $json.erid_token }}`\\n*Platform:* {{ $json.platform }}\\n*Injected copy preview:*\\n```{{ $json.injected_ad_text.substring(0, 200) }}```\\n{{ $json.exceeds_platform_limit ? ':warning: Copy exceeds platform char limit — shorten original text' : '' }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-notify-erid-done",
+      "name": "Slack — ERID Registration Complete",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2220, 340],
+      "notes": "Notifies team that ERID token is ready. Includes injected copy preview for final human review before publishing."
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 10 25 * *"
+            }
+          ]
+        }
+      },
+      "id": "node-monthly-report-trigger",
+      "name": "Schedule — Monthly ОРД Impression Report (25th)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 580],
+      "notes": "Triggers monthly impression reporting to ОРД. ФЗ-38 requires reporting by 30th of following month. Running on 25th for buffer."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT e.erid_token, e.ord_creative_id, e.platform, e.creative_id, e.ad_name,\n       COALESCE(SUM(c.impressions), 0) as total_impressions\nFROM erid_tokens e\nLEFT JOIN campaigns c ON c.creative_id = e.creative_id\nWHERE e.status = 'active'\n  AND e.registered_at >= DATE_TRUNC('month', NOW() - INTERVAL '1 month')\n  AND e.registered_at < DATE_TRUNC('month', NOW())\nGROUP BY e.erid_token, e.ord_creative_id, e.platform, e.creative_id, e.ad_name\nORDER BY total_impressions DESC;"
+      },
+      "id": "node-query-impressions",
+      "name": "Postgres — Query Monthly Impressions per ERID",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [460, 580],
+      "notes": "Aggregates impressions per ERID token for the previous calendar month."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://ord.vk.com/api/v1/statistics",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.VK_ORD_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"ord_creative_id\": \"{{ $json.ord_creative_id }}\",\n  \"erid\": \"{{ $json.erid_token }}\",\n  \"period\": \"{{ new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1).toISOString().split('T')[0] }}\",\n  \"impressions\": {{ $json.total_impressions }}\n}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-report-impressions",
+      "name": "VK ОРД API — Submit Monthly Impression Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 580],
+      "notes": "Submits monthly impression count to VK ОРД. Required by ФЗ-38 by 30th of following month. TODO: verify statistics endpoint path from VK ОРД docs."
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "erid_tokens"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "last_reported_at": "={{ new Date().toISOString() }}",
+            "last_reported_impressions": "={{ $('Postgres — Query Monthly Impressions per ERID').item.json.total_impressions }}"
+          }
+        },
+        "where": {
+          "values": [
+            {
+              "column": "erid_token",
+              "value": "={{ $('Postgres — Query Monthly Impressions per ERID').item.json.erid_token }}"
+            }
+          ]
+        }
+      },
+      "id": "node-update-report-status",
+      "name": "Postgres — Update ERID Report Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [900, 580],
+      "notes": "Updates erid_tokens table to record that monthly impression report was submitted."
+    }
+  ],
+  "connections": {
+    "Webhook — New RU Creative Approved": {
+      "main": [
+        [
+          {
+            "node": "Respond 202 — Accepted",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code — Validate Creative Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Validate Creative Payload": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Check Existing ERID Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres — Check Existing ERID Token": {
+      "main": [
+        [
+          {
+            "node": "Filter — Needs New ERID Registration",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter — Needs New ERID Registration": {
+      "main": [
+        [
+          {
+            "node": "VK ОРД API — Register Creative",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VK ОРД API — Register Creative": {
+      "main": [
+        [
+          {
+            "node": "Code — Parse ОРД Registration Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Parse ОРД Registration Response": {
+      "main": [
+        [
+          {
+            "node": "VK ОРД API — Retrieve ERID Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VK ОРД API — Retrieve ERID Token": {
+      "main": [
+        [
+          {
+            "node": "Code — Inject ERID Token into Ad Copy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Inject ERID Token into Ad Copy": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Store ERID Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres — Store ERID Token": {
+      "main": [
+        [
+          {
+            "node": "Slack — ERID Registration Complete",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule — Monthly ОРД Impression Report (25th)": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Query Monthly Impressions per ERID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres — Query Monthly Impressions per ERID": {
+      "main": [
+        [
+          {
+            "node": "VK ОРД API — Submit Monthly Impression Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VK ОРД API — Submit Monthly Impression Report": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Update ERID Report Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    { "name": "erid" },
+    { "name": "ord" },
+    { "name": "ru-compliance" },
+    { "name": "fz-38" }
+  ],
+  "triggerCount": 2,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

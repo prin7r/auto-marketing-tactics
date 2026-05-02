@@ -1,0 +1,274 @@
+version: "3.8"
+
+# Dual-Market Reputation Hub — Multi-Location + AI Sentiment + Response Automation
+# Production: Hetzner CX32 (EU) or Selectel Cloud (RU, ФЗ-152)
+# All services on one host; scale Playwright scraper separately if needed
+
+services:
+  # ─── n8n Workflow Engine ───────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:1.42.1
+    container_name: reputation-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=Europe/Moscow
+      - TZ=Europe/Moscow
+      # PostgreSQL backend for n8n
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-reputationdb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-reputation}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      # Queue mode
+      - EXECUTIONS_MODE=queue
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+      # ── Review platform credentials ──
+      - GBP_ACCESS_TOKEN=${GBP_ACCESS_TOKEN}
+      - GBP_ACCOUNT_ID=${GBP_ACCOUNT_ID}
+      - GBP_LOCATION_IDS=${GBP_LOCATION_IDS}
+      - TRUSTPILOT_API_KEY=${TRUSTPILOT_API_KEY}
+      - TRUSTPILOT_API_SECRET=${TRUSTPILOT_API_SECRET}
+      - TRUSTPILOT_BUSINESS_UNIT_ID=${TRUSTPILOT_BUSINESS_UNIT_ID}
+      - YELP_FUSION_API_KEY=${YELP_FUSION_API_KEY}
+      - YANDEX_BUSINESS_OAUTH_TOKEN=${YANDEX_BUSINESS_OAUTH_TOKEN}
+      - YANDEX_BUSINESS_COMPANY_ID=${YANDEX_BUSINESS_COMPANY_ID}
+      - YANDEX_MAPS_API_KEY=${YANDEX_MAPS_API_KEY}
+      - TWOGIS_API_KEY=${TWOGIS_API_KEY}
+      - TWOGIS_COMPANY_ID=${TWOGIS_COMPANY_ID}
+      - FLAMP_SCRAPER_COMPANY_URL=${FLAMP_SCRAPER_COMPANY_URL}
+      - YOTPO_APP_KEY=${YOTPO_APP_KEY}
+      - YOTPO_API_SECRET=${YOTPO_API_SECRET}
+      - G2_PARTNER_API_KEY=${G2_PARTNER_API_KEY}
+      - G2_PRODUCT_ID=${G2_PRODUCT_ID}
+      # ── AI ──
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # ── Messaging / review request ──
+      - UNISENDER_API_KEY=${UNISENDER_API_KEY}
+      - SENDGRID_API_KEY=${SENDGRID_API_KEY}
+      - SMSC_LOGIN=${SMSC_LOGIN}
+      - SMSC_PASSWORD=${SMSC_PASSWORD}
+      - DIALOG360_API_KEY=${DIALOG360_API_KEY}
+      - DIALOG360_CHANNEL_ID=${DIALOG360_CHANNEL_ID}
+      # ── CRM / ticketing / approvals ──
+      - HUBSPOT_ACCESS_TOKEN=${HUBSPOT_ACCESS_TOKEN}
+      - ZENDESK_SUBDOMAIN=${ZENDESK_SUBDOMAIN}
+      - ZENDESK_EMAIL=${ZENDESK_EMAIL}
+      - ZENDESK_API_TOKEN=${ZENDESK_API_TOKEN}
+      - NOTION_TOKEN=${NOTION_TOKEN}
+      - NOTION_CASE_STUDIES_DB=${NOTION_CASE_STUDIES_DB}
+      # ── Social proof ──
+      - TESTIMONIAL_API_KEY=${TESTIMONIAL_API_KEY}
+      - TESTIMONIAL_SPACE_ID=${TESTIMONIAL_SPACE_ID}
+      # ── ОРД / ФЗ-38 ──
+      - ORD_OPERATOR_KEY=${ORD_OPERATOR_KEY}
+      - ORD_ACCOUNT_ID=${ORD_ACCOUNT_ID}
+      # ── Alerts ──
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL}
+      # ── Scraper endpoint ──
+      - PLAYWRIGHT_SCRAPER_URL=http://playwright-scraper:3001
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    networks:
+      - reputation-net
+
+  # ─── n8n Worker (queue mode) ───────────────────────────────────────────────
+  n8n-worker:
+    image: n8nio/n8n:1.42.1
+    container_name: reputation-n8n-worker
+    restart: unless-stopped
+    command: worker
+    environment:
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=Europe/Moscow
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-reputationdb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-reputation}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      - EXECUTIONS_MODE=queue
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - HUBSPOT_ACCESS_TOKEN=${HUBSPOT_ACCESS_TOKEN}
+      - ZENDESK_SUBDOMAIN=${ZENDESK_SUBDOMAIN}
+      - ZENDESK_EMAIL=${ZENDESK_EMAIL}
+      - ZENDESK_API_TOKEN=${ZENDESK_API_TOKEN}
+      - NOTION_TOKEN=${NOTION_TOKEN}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL}
+      - PLAYWRIGHT_SCRAPER_URL=http://playwright-scraper:3001
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - reputation-net
+
+  # ─── PostgreSQL ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: reputation-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-reputation}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-reputationdb}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/010-schema.sql:ro
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/020-views.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-reputation}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - reputation-net
+
+  # ─── Redis (queue + dedup) ─────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: reputation-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: redis-server --save 60 1 --loglevel warning --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - reputation-net
+
+  # ─── Playwright Scraper (READ-ONLY, Otzovik/iRecommend/Flamp) ─────────────
+  # ⚠ WARNING: Scraping these platforms may violate their Terms of Service.
+  # Use only for monitoring / read access. No posting, no authentication.
+  # Rate-limit: 1 req/5s. Always honor robots.txt.
+  playwright-scraper:
+    image: mcr.microsoft.com/playwright:v1.43.0-jammy
+    container_name: reputation-playwright
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - SCRAPER_PORT=3001
+      - RATE_LIMIT_MS=5000
+      - MAX_RETRIES=3
+      - USER_AGENT=${SCRAPER_USER_AGENT:-Mozilla/5.0 (compatible; ReputationMonitor/1.0)}
+      - FLAMP_COMPANY_URL=${FLAMP_SCRAPER_COMPANY_URL}
+      - OTZOVIK_QUERY=${OTZOVIK_SEARCH_QUERY}
+      - IRECOMMEND_QUERY=${IRECOMMEND_SEARCH_QUERY}
+    volumes:
+      - playwright_data:/ms-playwright
+    networks:
+      - reputation-net
+    # Inline Node.js HTTP server as entrypoint
+    entrypoint: >
+      bash -c "
+        npm install -g playwright-scraper-server 2>/dev/null || true;
+        node -e \"
+          const http = require('http');
+          const { chromium } = require('playwright');
+          const port = process.env.SCRAPER_PORT || 3001;
+          const rateMs = parseInt(process.env.RATE_LIMIT_MS) || 5000;
+          let lastReq = 0;
+          const server = http.createServer(async (req, res) => {
+            if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+            const now = Date.now();
+            if (now - lastReq < rateMs) {
+              res.writeHead(429, {'Content-Type':'application/json'});
+              res.end(JSON.stringify({error:'rate_limited'})); return;
+            }
+            lastReq = now;
+            let body = '';
+            req.on('data', d => body += d);
+            req.on('end', async () => {
+              try {
+                const {url} = JSON.parse(body);
+                const browser = await chromium.launch({args:['--no-sandbox']});
+                const page = await browser.newPage();
+                await page.goto(url, {waitUntil:'networkidle',timeout:15000});
+                const html = await page.content();
+                await browser.close();
+                res.writeHead(200, {'Content-Type':'application/json'});
+                res.end(JSON.stringify({html}));
+              } catch(e) {
+                res.writeHead(500, {'Content-Type':'application/json'});
+                res.end(JSON.stringify({error:e.message}));
+              }
+            });
+          });
+          server.listen(port, () => console.log('Scraper listening on', port));
+        \"
+      "
+
+  # ─── Grafana (dashboards) ──────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: reputation-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SERVER_DOMAIN=${GRAFANA_DOMAIN:-localhost}
+      - GF_SERVER_ROOT_URL=http://${GRAFANA_DOMAIN:-localhost}:3000
+      - GF_INSTALL_PLUGINS=grafana-postgresql-datasource
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - reputation-net
+
+volumes:
+  n8n_data:
+  postgres_data:
+  redis_data:
+  playwright_data:
+  grafana_data:
+
+networks:
+  reputation-net:
+    driver: bridge

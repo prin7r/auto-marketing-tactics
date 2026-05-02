@@ -1,0 +1,212 @@
+version: "3.8"
+
+# SEO Dual-Stack RU+Global — Local development stack
+# Production: VPS 4 vCPU / 8 GB; n8n + postgres + redis on same host
+# Screaming Frog CLI and Lighthouse CI run as one-shot containers
+
+services:
+  # ─── n8n Workflow Engine ───────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: seo-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-seodb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-postgres}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - EXECUTIONS_MODE=queue
+      - GENERIC_TIMEZONE=Europe/Moscow
+      - TZ=Europe/Moscow
+      # API keys forwarded to Code nodes
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - AHREFS_API_KEY=${AHREFS_API_KEY}
+      - RUSH_ANALYTICS_KEY=${RUSH_ANALYTICS_KEY}
+      - TEXTRU_API_KEY=${TEXTRU_API_KEY}
+      - SURFER_API_KEY=${SURFER_API_KEY}
+      - PITCHBOX_API_KEY=${PITCHBOX_API_KEY}
+      - PITCHBOX_CAMPAIGN_ID=${PITCHBOX_CAMPAIGN_ID}
+      - YANDEX_WEBMASTER_TOKEN=${YANDEX_WEBMASTER_TOKEN}
+      - YANDEX_USER_ID=${YANDEX_USER_ID}
+      - YANDEX_BUSINESS_OAUTH_TOKEN=${YANDEX_BUSINESS_OAUTH_TOKEN}
+      - YANDEX_BUSINESS_ID=${YANDEX_BUSINESS_ID}
+      - GSC_SERVICE_ACCOUNT_JSON=${GSC_SERVICE_ACCOUNT_JSON}
+      - GSC_SITE_URL=${GSC_SITE_URL}
+      - GBP_ACCOUNT_ID=${GBP_ACCOUNT_ID}
+      - GBP_LOCATION_ID=${GBP_LOCATION_ID}
+      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+      - SLACK_SEO_ALERTS_CHANNEL=${SLACK_SEO_ALERTS_CHANNEL:-#seo-alerts}
+      - SLACK_SEO_TECH_CHANNEL=${SLACK_SEO_TECH_CHANNEL:-#seo-tech}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - LINEAR_API_KEY=${LINEAR_API_KEY}
+      - JIRA_BASE_URL=${JIRA_BASE_URL}
+      - JIRA_EMAIL=${JIRA_EMAIL}
+      - JIRA_API_TOKEN=${JIRA_API_TOKEN}
+      - NOTION_API_KEY=${NOTION_API_KEY}
+      - NOTION_CONTENT_DB_ID=${NOTION_CONTENT_DB_ID}
+      - WORDPRESS_URL=${WORDPRESS_URL}
+      - WORDPRESS_USER=${WORDPRESS_USER}
+      - WORDPRESS_APP_PASSWORD=${WORDPRESS_APP_PASSWORD}
+      - TARGET_DOMAIN=${TARGET_DOMAIN}
+      - TARGET_DOMAIN_RU=${TARGET_DOMAIN_RU}
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-seodb}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - sf_output:/tmp/sf-output:rw
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - seo-net
+
+  # ─── n8n Worker (queue processing) ────────────────────────────────────────
+  n8n-worker:
+    image: n8nio/n8n:latest
+    container_name: seo-n8n-worker
+    restart: unless-stopped
+    command: worker
+    environment:
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-seodb}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-postgres}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - EXECUTIONS_MODE=queue
+      - GENERIC_TIMEZONE=Europe/Moscow
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - sf_output:/tmp/sf-output:rw
+    depends_on:
+      - n8n
+    networks:
+      - seo-net
+
+  # ─── PostgreSQL ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: seo-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-seodb}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/002-views.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - seo-net
+
+  # ─── Redis (n8n queue backend) ─────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: seo-redis
+    restart: unless-stopped
+    command: redis-server --save 60 1 --loglevel warning
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - seo-net
+
+  # ─── Screaming Frog CLI ────────────────────────────────────────────────────
+  # One-shot: n8n Execute Command node starts this via `docker run`
+  # Image includes the SF CLI binary + headless Java runtime
+  screaming-frog:
+    image: nicholasmckinney/screamingfrog-cli:latest   # TODO: verify exact image tag
+    container_name: seo-screamingfrog
+    profiles:
+      - crawl
+    environment:
+      - SF_LICENSE_KEY=${SF_LICENSE_KEY}
+    volumes:
+      - sf_output:/output
+    command: >
+      --crawl ${TARGET_DOMAIN:-https://example.com}
+      --headless
+      --output-folder /output
+      --export-tabs "Response Codes,Page Titles,Meta Description,H1,Images,Canonical,Pagination,Structured Data"
+      --overwrite
+    networks:
+      - seo-net
+
+  # ─── Lighthouse CI ─────────────────────────────────────────────────────────
+  lighthouse:
+    image: patrickhulce/lhci-server:latest
+    container_name: seo-lighthouse
+    restart: unless-stopped
+    ports:
+      - "9001:9001"
+    environment:
+      - LHCI_STORAGE__SQL__DIALECT=pg
+      - LHCI_STORAGE__SQL__DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-seodb}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - seo-net
+
+  # ─── Chrome (headless, for scraping & Lighthouse runs) ────────────────────
+  chrome:
+    image: browserless/chrome:latest
+    container_name: seo-chrome
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - MAX_CONCURRENT_SESSIONS=5
+      - DEFAULT_LAUNCH_ARGS=["--no-sandbox","--disable-gpu"]
+      - TOKEN=${BROWSERLESS_TOKEN:-local-dev-token}
+    networks:
+      - seo-net
+
+volumes:
+  n8n_data:
+  postgres_data:
+  redis_data:
+  sf_output:
+
+networks:
+  seo-net:
+    driver: bridge

@@ -1,0 +1,176 @@
+{
+  "name": "Content: Repurpose — Blog → Twitter Thread + LinkedIn + Instagram + Podcast Teaser",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ghost-publish-webhook",
+        "responseMode": "onReceived",
+        "options": { "rawBody": true }
+      },
+      "id": "node-ghost-webhook",
+      "name": "Ghost — post.published Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [240, 300],
+      "notes": "Configure in Ghost Admin > Integrations > Add webhook: Event=post.published, URL=https://your-n8n.com/webhook/ghost-publish-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate Ghost webhook HMAC signature and extract post data\nconst rawBody = $input.first().binary?.data || '';\nconst signature = $input.first().headers?.['x-ghost-signature'] || '';\nconst secret = $env.WEBHOOK_SECRET || '';\n\n// HMAC validation (skip in dev if secret not set)\nif (secret && signature) {\n  const crypto = require('crypto');\n  const [algo, sigHex] = signature.split('=');\n  const hmac = crypto.createHmac('sha256', secret);\n  const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : JSON.stringify($input.first().json);\n  hmac.update(bodyStr);\n  const expected = hmac.digest('hex');\n  if (expected !== sigHex) {\n    throw new Error('[CONTENT_REPURPOSE_DEBUG] Ghost webhook HMAC validation failed — rejecting');\n  }\n}\n\nconst body = $input.first().json;\nconst post = body.post?.current || body.post || {};\n\nif (!post.id) throw new Error('[CONTENT_REPURPOSE_DEBUG] No post data in Ghost webhook payload');\n\n// Determine market from post tags\nconst tags = (post.tags || []).map(t => t.slug || t.name?.toLowerCase());\nconst market = tags.includes('ru') ? 'ru' : tags.includes('global') ? 'global' : 'both';\n\nreturn [{ json: {\n  postId: post.id,\n  title: post.title,\n  slug: post.slug,\n  excerpt: post.custom_excerpt || post.excerpt || '',\n  html: post.html || '',\n  featureImage: post.feature_image || null,\n  publishedAt: post.published_at,\n  url: post.url,\n  authors: (post.authors || []).map(a => a.name),\n  tags: tags,\n  market,\n  repurposeJobId: `repurpose_${post.id}_${Date.now()}`\n}}];"
+      },
+      "id": "node-validate-ghost",
+      "name": "Validate Ghost Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract clean text from Ghost HTML for Claude processing\n// Strip HTML tags, keep structure signals\nconst item = $input.first().json;\nconst html = item.html || '';\n\n// Simple HTML to text (no external libs needed)\nconst cleanText = html\n  .replace(/<h[1-6][^>]*>(.*?)<\\/h[1-6]>/gi, '\\n\\n## $1\\n')\n  .replace(/<p[^>]*>(.*?)<\\/p>/gi, '$1\\n\\n')\n  .replace(/<li[^>]*>(.*?)<\\/li>/gi, '- $1\\n')\n  .replace(/<strong[^>]*>(.*?)<\\/strong>/gi, '*$1*')\n  .replace(/<em[^>]*>(.*?)<\\/em>/gi, '_$1_')\n  .replace(/<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)<\\/a>/gi, '$2 [$1]')\n  .replace(/<[^>]+>/g, '')\n  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ').replace(/&#[0-9]+;/g, '')\n  .replace(/\\n{3,}/g, '\\n\\n')\n  .trim();\n\nconst wordCount = cleanText.split(/\\s+/).length;\n\nreturn [{ json: { ...item, cleanText, wordCount } }];"
+      },
+      "id": "node-extract-text",
+      "name": "Extract Clean Text from HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Sonnet 4.6: generate Twitter/X thread (8-12 tweets)\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu ? 'Write the thread in Russian. Use informal but professional tone suitable for RU Twitter/X and Telegram.' : 'Write in English. Use direct, punchy tone suitable for Twitter/X.';\n\nconst prompt = `Convert this blog post into a Twitter/X thread.\n\n${langNote}\n\nBlog title: ${item.title}\nBlog URL: ${item.url}\n\nBlog content:\n${item.cleanText.slice(0, 4000)}\n\nInstructions:\n- First tweet (hook): 1 compelling sentence that makes people want to read on. Start with a number or bold claim. Max 250 chars.\n- Tweets 2-10: each covers ONE insight from the blog. Max 250 chars each. Use line breaks. No hashtag spam (max 2 hashtags total).\n- Last tweet: summary + link to full post + 1-2 relevant hashtags.\n- Number each tweet: \"1/\", \"2/\" etc.\n- Make each tweet standalone — useful even without reading the others.\n\nReturn as JSON array: [{\"tweet_num\": 1, \"text\": \"...\", \"is_last\": false}, ...]\nLast tweet must have \"is_last\": true and include the URL ${item.url}`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-sonnet-4-6',\n    max_tokens: 2048,\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst raw = result.content?.[0]?.text || '[]';\n\nlet tweets;\ntry {\n  const match = raw.match(/\\[[\\s\\S]+\\]/);\n  tweets = match ? JSON.parse(match[0]) : [];\n} catch (e) {\n  tweets = [];\n  console.warn(`[CONTENT_REPURPOSE_DEBUG] Twitter thread parse failed: ${e.message}`);\n}\n\nreturn [{ json: { ...item, twitterThread: tweets, twitterCount: tweets.length } }];"
+      },
+      "id": "node-twitter-thread",
+      "name": "Claude — Twitter/X Thread",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Sonnet 4.6: generate LinkedIn post (long-form, professional)\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu\n  ? 'Write in Russian. Professional but warm tone for LinkedIn RU audience.'\n  : 'Write in English. Thoughtful, professional tone for LinkedIn.';\n\nconst prompt = `Write a LinkedIn post based on this blog article.\n\n${langNote}\n\nTitle: ${item.title}\nURL: ${item.url}\n\nContent summary:\n${item.cleanText.slice(0, 3000)}\n\nInstructions:\n- Length: 800-1200 characters (LinkedIn sweet spot for engagement)\n- Structure: hook (2 lines) → 3-5 key insights (short paragraphs) → conclusion + CTA → link\n- Use line breaks generously (LinkedIn rewards white space)\n- First line MUST be a compelling hook (question, bold claim, or surprising stat)\n- Include 3-5 relevant hashtags at the end\n- End with a question to drive comments\n- Include the URL ${item.url}\n\nReturn JSON: { \"text\": \"<full post text>\", \"char_count\": <number>, \"hashtags\": [\"#tag1\", ...] }`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-sonnet-4-6',\n    max_tokens: 1024,\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst raw = result.content?.[0]?.text || '{}';\n\nlet linkedinPost;\ntry {\n  const match = raw.match(/\\{[\\s\\S]+\\}/);\n  linkedinPost = match ? JSON.parse(match[0]) : { text: raw, char_count: raw.length };\n} catch (e) {\n  linkedinPost = { text: raw, char_count: raw.length };\n}\n\nreturn [{ json: { ...item, linkedinPost } }];"
+      },
+      "id": "node-linkedin-post",
+      "name": "Claude — LinkedIn Post",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Sonnet 4.6: generate Instagram carousel outline (8 slides)\n// Canva Connect will render the actual slides from this outline\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu ? 'Write in Russian.' : 'Write in English.';\n\nconst prompt = `Create an Instagram carousel (8 slides) based on this article.\n\n${langNote}\n\nTitle: ${item.title}\n\nContent:\n${item.cleanText.slice(0, 3000)}\n\nSlide format:\n- Slide 1 (Cover): Big hook headline + 1 subline. Must grab attention in feed.\n- Slides 2-7 (Content): Each slide = 1 insight. Title (max 8 words) + 2-3 bullet points (max 15 words each).\n- Slide 8 (CTA): \"Read the full guide\" + URL or \"Follow for more\" CTA.\n\nReturn JSON array:\n[{\n  \"slide_num\": 1,\n  \"type\": \"cover\",\n  \"headline\": \"<text>\",\n  \"subline\": \"<text>\",\n  \"bg_color_suggestion\": \"#hexcolor\",\n  \"emoji\": \"<1-2 emojis>\"\n}, {\n  \"slide_num\": 2,\n  \"type\": \"content\",\n  \"title\": \"<text>\",\n  \"bullets\": [\"<text>\", \"<text>\", \"<text>\"],\n  \"emoji\": \"<emoji>\"\n}, ...]\n\nCaption for the post (for first slide): engaging hook + CTA + 5-8 hashtags.\nAdd a 'caption' field to slide 1 JSON.`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-sonnet-4-6',\n    max_tokens: 2048,\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst raw = result.content?.[0]?.text || '[]';\n\nlet carousel;\ntry {\n  const match = raw.match(/\\[[\\s\\S]+\\]/);\n  carousel = match ? JSON.parse(match[0]) : [];\n} catch (e) {\n  carousel = [];\n  console.warn(`[CONTENT_REPURPOSE_DEBUG] Carousel parse failed: ${e.message}`);\n}\n\nreturn [{ json: { ...item, instagramCarousel: carousel, carouselSlideCount: carousel.length } }];"
+      },
+      "id": "node-instagram-carousel",
+      "name": "Claude — Instagram Carousel",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 440]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Haiku 4.5: generate podcast teaser (60-second script)\n// Haiku 4.5 is sufficient for short-form audio script generation\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu ? 'Script in Russian. Energetic, conversational podcast host voice.' : 'Script in English. Warm, conversational podcast host voice.';\n\nconst prompt = `Write a 60-second podcast teaser script for this article.\n\n${langNote}\n\nArticle: \"${item.title}\"\nURL: ${item.url}\n\nKey points:\n${item.cleanText.slice(0, 1500)}\n\nScript format:\n- Opening hook: 1 compelling question or statement (5-8 seconds)\n- 3 key takeaways: conversational, no jargon (40 seconds)\n- CTA: \"Read the full article at [URL], link in bio\" (10 seconds)\n- Total: ~150-170 words (60 seconds at average speaking pace)\n\nReturn JSON: { \"script\": \"<full script>\", \"word_count\": <number>, \"duration_estimate_sec\": <number> }`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-haiku-4-5',\n    max_tokens: 512,\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst raw = result.content?.[0]?.text || '{}';\n\nlet teaser;\ntry {\n  const match = raw.match(/\\{[\\s\\S]+\\}/);\n  teaser = match ? JSON.parse(match[0]) : { script: raw, word_count: raw.split(/\\s+/).length };\n} catch (e) {\n  teaser = { script: raw, word_count: raw.split(/\\s+/).length };\n}\n\nreturn [{ json: { ...item, podcastTeaser: teaser } }];"
+      },
+      "id": "node-podcast-teaser",
+      "name": "Claude Haiku 4.5 — Podcast Teaser",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 580]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combinationMode": "multiplex",
+        "options": {}
+      },
+      "id": "node-merge-content",
+      "name": "Merge All Repurposed Content",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [1140, 370]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ayrshare: schedule Twitter thread + LinkedIn post + Instagram carousel\n// https://docs.ayrshare.com/rest-api/endpoints/post\nconst item = $input.first().json;\nconst ayrKey = $env.AYRSHARE_API_KEY;\n\nif (!ayrKey) {\n  console.warn('[CONTENT_REPURPOSE_DEBUG] Ayrshare API key missing — skipping distribution');\n  return [{ json: { ...item, ayrshareSkipped: true } }];\n}\n\n// Schedule: publish 2 hours from now (avoid posting immediately after blog publish)\nconst scheduleTime = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();\n\nconst results = [];\n\n// 1. Twitter/X thread\nif (item.twitterThread && item.twitterThread.length > 0) {\n  const tweetTexts = item.twitterThread.map(t => t.text);\n  try {\n    const resp = await $http.request({\n      method: 'POST',\n      url: 'https://app.ayrshare.com/api/post',\n      headers: {\n        'Authorization': `Bearer ${ayrKey}`,\n        'Content-Type': 'application/json'\n      },\n      body: JSON.stringify({\n        post: tweetTexts[0],\n        platforms: ['twitter'],\n        scheduleDate: scheduleTime,\n        twitterOptions: { thread: tweetTexts.slice(1) }\n      })\n    });\n    const r = JSON.parse(resp.body);\n    results.push({ platform: 'twitter', postId: r.id, status: r.status });\n  } catch (e) {\n    console.warn(`[CONTENT_REPURPOSE_DEBUG] Ayrshare Twitter post failed: ${e.message}`);\n    results.push({ platform: 'twitter', error: e.message });\n  }\n}\n\n// 2. LinkedIn post\nif (item.linkedinPost?.text) {\n  const liSchedule = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString(); // 4h after blog\n  try {\n    const resp = await $http.request({\n      method: 'POST',\n      url: 'https://app.ayrshare.com/api/post',\n      headers: {\n        'Authorization': `Bearer ${ayrKey}`,\n        'Content-Type': 'application/json'\n      },\n      body: JSON.stringify({\n        post: item.linkedinPost.text,\n        platforms: ['linkedin'],\n        scheduleDate: liSchedule,\n        mediaUrls: item.featureImage ? [item.featureImage] : []\n      })\n    });\n    const r = JSON.parse(resp.body);\n    results.push({ platform: 'linkedin', postId: r.id, status: r.status });\n  } catch (e) {\n    console.warn(`[CONTENT_REPURPOSE_DEBUG] Ayrshare LinkedIn post failed: ${e.message}`);\n    results.push({ platform: 'linkedin', error: e.message });\n  }\n}\n\n// 3. Telegram channel post (direct)\nif (item.market === 'ru' || item.market === 'both') {\n  const botToken = $env.TELEGRAM_BOT_TOKEN;\n  const channelId = $env.TELEGRAM_CHANNEL_ID;\n  if (botToken && channelId) {\n    const caption = item.linkedinPost?.text?.slice(0, 1000) || item.excerpt || item.title;\n    try {\n      await $http.request({\n        method: 'POST',\n        url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n        headers: { 'Content-Type': 'application/json' },\n        body: JSON.stringify({\n          chat_id: channelId,\n          text: `📝 *${item.title}*\\n\\n${caption}\\n\\n🔗 ${item.url}`,\n          parse_mode: 'Markdown',\n          disable_web_page_preview: false\n        })\n      });\n      results.push({ platform: 'telegram', status: 'sent' });\n    } catch (e) {\n      console.warn(`[CONTENT_REPURPOSE_DEBUG] Telegram post failed: ${e.message}`);\n      results.push({ platform: 'telegram', error: e.message });\n    }\n  }\n}\n\nreturn [{ json: { ...item, distributionResults: results, distributedAt: new Date().toISOString() } }];"
+      },
+      "id": "node-ayrshare-distribute",
+      "name": "Ayrshare — Distribute to Social",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 370]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "distributions",
+        "columns": "post_id,post_title,post_url,market,twitter_thread_json,linkedin_post_json,instagram_carousel_json,podcast_teaser_json,distribution_results_json,distributed_at",
+        "additionalFields": {}
+      },
+      "id": "node-pg-distributions",
+      "name": "PostgreSQL — Log Distribution",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [1580, 300],
+      "credentials": {
+        "postgres": {
+          "id": "pg-content-db",
+          "name": "Content DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Summary alert to editorial team\nconst item = $input.first().json;\nconst botToken = $env.TELEGRAM_BOT_TOKEN;\nconst alertChat = $env.TELEGRAM_ALERT_CHAT_ID;\n\nif (!botToken || !alertChat) return [{ json: item }];\n\nconst results = item.distributionResults || [];\nconst successPlatforms = results.filter(r => !r.error).map(r => r.platform).join(', ');\nconst failedPlatforms = results.filter(r => r.error).map(r => `${r.platform}: ${r.error}`).join('\\n');\n\nconst msg = `✅ *Content Repurposed & Distributed*\n\n*Post:* ${item.title}\n*Market:* ${item.market?.toUpperCase()}\n\n*Distributed to:* ${successPlatforms || 'none'}\n${failedPlatforms ? `*Failed:* ${failedPlatforms}` : ''}\n\n*Twitter thread:* ${item.twitterCount || 0} tweets\n*Carousel slides:* ${item.carouselSlideCount || 0}\n*Podcast teaser:* ${item.podcastTeaser?.word_count || 0} words\n\n🔗 ${item.url}`;\n\nawait $http.request({\n  method: 'POST',\n  url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n  headers: { 'Content-Type': 'application/json' },\n  body: JSON.stringify({ chat_id: alertChat, text: msg, parse_mode: 'Markdown' })\n});\n\nreturn [{ json: item }];"
+      },
+      "id": "node-summary-alert",
+      "name": "Telegram — Distribution Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 300]
+    }
+  ],
+  "connections": {
+    "Ghost — post.published Webhook": {
+      "main": [[{ "node": "Validate Ghost Payload", "type": "main", "index": 0 }]]
+    },
+    "Validate Ghost Payload": {
+      "main": [[{ "node": "Extract Clean Text from HTML", "type": "main", "index": 0 }]]
+    },
+    "Extract Clean Text from HTML": {
+      "main": [[
+        { "node": "Claude — Twitter/X Thread", "type": "main", "index": 0 },
+        { "node": "Claude — LinkedIn Post", "type": "main", "index": 0 },
+        { "node": "Claude — Instagram Carousel", "type": "main", "index": 0 },
+        { "node": "Claude Haiku 4.5 — Podcast Teaser", "type": "main", "index": 0 }
+      ]]
+    },
+    "Claude — Twitter/X Thread": {
+      "main": [[{ "node": "Merge All Repurposed Content", "type": "main", "index": 0 }]]
+    },
+    "Claude — LinkedIn Post": {
+      "main": [[{ "node": "Merge All Repurposed Content", "type": "main", "index": 1 }]]
+    },
+    "Claude — Instagram Carousel": {
+      "main": [[{ "node": "Merge All Repurposed Content", "type": "main", "index": 2 }]]
+    },
+    "Claude Haiku 4.5 — Podcast Teaser": {
+      "main": [[{ "node": "Merge All Repurposed Content", "type": "main", "index": 3 }]]
+    },
+    "Merge All Repurposed Content": {
+      "main": [[{ "node": "Ayrshare — Distribute to Social", "type": "main", "index": 0 }]]
+    },
+    "Ayrshare — Distribute to Social": {
+      "main": [[
+        { "node": "PostgreSQL — Log Distribution", "type": "main", "index": 0 },
+        { "node": "Telegram — Distribution Summary", "type": "main", "index": 0 }
+      ]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "last",
+    "executionTimeout": 180
+  },
+  "tags": [{ "name": "content-factory" }, { "name": "stage-4-distribute" }, { "name": "repurpose" }],
+  "pinData": {}
+}

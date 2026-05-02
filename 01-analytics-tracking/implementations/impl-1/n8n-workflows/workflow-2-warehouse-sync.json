@@ -1,0 +1,394 @@
+{
+  "name": "Analytics — 2. Warehouse Sync (GA4 + YM Logs → ClickHouse)",
+  "active": true,
+  "id": "warehouse-sync-wf-002",
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 3 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule — daily 03:00 MSK",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compute date range for yesterday (UTC)\nconst now = new Date();\nconst yesterday = new Date(now);\nyesterday.setDate(yesterday.getDate() - 1);\n\nconst fmt = (d) => d.toISOString().split('T')[0]; // YYYY-MM-DD\n\n// Also compute 7 days ago for backfill safety window\nconst sevenDaysAgo = new Date(now);\nsevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);\n\nreturn [{\n  json: {\n    date_yesterday: fmt(yesterday),\n    date_7d_ago: fmt(sevenDaysAgo),\n    sync_start_ts: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "compute-date-range",
+      "name": "Compute Date Range",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=INSERT INTO jobs (job_type, job_date, status, started_at) VALUES ('warehouse_sync', '{{ $json.date_yesterday }}', 'running', NOW()) ON CONFLICT (job_type, job_date) DO UPDATE SET status = 'running', started_at = NOW() RETURNING id",
+        "options": {}
+      },
+      "id": "log-job-start",
+      "name": "PG — Log Job Start",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 300],
+      "credentials": {
+        "postgres": {
+          "id": "postgres-analytics-creds",
+          "name": "Analytics PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// GA4 Data API request body\n// Docs: https://developers.google.com/analytics/devguides/reporting/data/v1/rest/v1beta/properties/runReport\nconst dateYesterday = $('compute-date-range').first().json.date_yesterday;\n\nconst requestBody = {\n  dateRanges: [{ startDate: dateYesterday, endDate: dateYesterday }],\n  dimensions: [\n    { name: 'date' },\n    { name: 'sessionSourceMedium' },\n    { name: 'sessionCampaignName' },\n    { name: 'deviceCategory' },\n    { name: 'country' },\n    { name: 'eventName' }\n  ],\n  metrics: [\n    { name: 'sessions' },\n    { name: 'totalUsers' },\n    { name: 'newUsers' },\n    { name: 'eventCount' },\n    { name: 'conversions' },\n    { name: 'totalRevenue' }\n  ],\n  limit: 100000\n};\n\nreturn [{ json: { requestBody, dateYesterday } }];"
+      },
+      "id": "build-ga4-request",
+      "name": "Build GA4 Data API Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Яндекс.Метрика Logs API — request log export\n// Docs: https://yandex.ru/dev/metrika/doc/api2/logs/ref/request.html\n// Step 1: POST to create log request (returns request_id)\nconst dateYesterday = $('compute-date-range').first().json.date_yesterday;\n\nconst logRequestBody = {\n  date1: dateYesterday,\n  date2: dateYesterday,\n  // Available fields: https://yandex.ru/dev/metrika/doc/api2/logs/fields/\n  fields: [\n    'ym:s:date',\n    'ym:s:clientID',\n    'ym:s:visitID',\n    'ym:s:lastTrafficSource',\n    'ym:s:lastAdvEngine',\n    'ym:s:lastCampaignName',\n    'ym:s:lastSocialNetwork',\n    'ym:s:lastSearchEngineRoot',\n    'ym:s:pageViews',\n    'ym:s:visitDuration',\n    'ym:s:bounced',\n    'ym:s:deviceCategory',\n    'ym:s:regionCountry',\n    'ym:s:goalsID',\n    'ym:s:goalsSerialNumber'\n  ].join(','),\n  source: 'visits'\n};\n\nreturn [{ json: { ymLogRequest: logRequestBody, dateYesterday } }];"
+      },
+      "id": "build-ym-request",
+      "name": "Build YM Logs API Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get GA4 OAuth token from service account JSON\n// Uses google-auth-library pattern via fetch\nconst saJson = JSON.parse(process.env.GA4_SERVICE_ACCOUNT_JSON || '{}');\nconst propertyId = process.env.GA4_PROPERTY_ID;\n\n// Token endpoint\nconst tokenUrl = 'https://oauth2.googleapis.com/token';\nconst scope = 'https://www.googleapis.com/auth/analytics.readonly';\n\n// Build JWT for service account auth\n// (In production, use n8n Google OAuth2 credential; this illustrates the flow)\nreturn [{\n  json: {\n    ga4_run_report_url: `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`,\n    sa_email: saJson.client_email || 'REPLACE_ME@project.iam.gserviceaccount.com',\n    // The actual token fetch should use n8n Google credential node\n    // Here we pass the request body through\n    request_body: $('build-ga4-request').first().json.requestBody,\n    date_yesterday: $('compute-date-range').first().json.date_yesterday\n  }\n}];"
+      },
+      "id": "ga4-auth-prep",
+      "name": "GA4 Auth Prep",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 200]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "url": "=https://analyticsdata.googleapis.com/v1beta/properties/{{ $env.GA4_PROPERTY_ID }}:runReport",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('build-ga4-request').first().json.requestBody) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "call-ga4-data-api",
+      "name": "GA4 Data API — runReport",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 200],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "ga4-oauth2-creds",
+          "name": "GA4 Service Account OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "=https://api-metrika.yandex.net/management/v1/counter/{{ $env.YM_COUNTER_ID }}/logrequests",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=OAuth {{ $env.YM_OAUTH_TOKEN }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "date1",
+              "value": "={{ $('compute-date-range').first().json.date_yesterday }}"
+            },
+            {
+              "name": "date2",
+              "value": "={{ $('compute-date-range').first().json.date_yesterday }}"
+            },
+            {
+              "name": "source",
+              "value": "visits"
+            },
+            {
+              "name": "fields",
+              "value": "ym:s:date,ym:s:clientID,ym:s:visitID,ym:s:lastTrafficSource,ym:s:lastCampaignName,ym:s:pageViews,ym:s:visitDuration,ym:s:bounced,ym:s:deviceCategory,ym:s:regionCountry,ym:s:goalsID"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "create-ym-log-request",
+      "name": "YM Logs API — Create Request",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Transform GA4 runReport response → ClickHouse sessions rows\n// GA4 response format: { dimensionHeaders, metricHeaders, rows }\nconst response = $input.first().json;\nconst dateYesterday = $('compute-date-range').first().json.date_yesterday;\n\nif (!response.rows || response.rows.length === 0) {\n  return [{ json: { rows_json: '', row_count: 0, source: 'ga4' } }];\n}\n\nconst rows = response.rows.map(row => {\n  const dims = row.dimensionValues.map(d => d.value);\n  const mets = row.metricValues.map(m => parseFloat(m.value) || 0);\n  \n  const [date, sessionSourceMedium, campaignName, deviceCategory, country, eventName] = dims;\n  const [sessions, totalUsers, newUsers, eventCount, conversions, revenue] = mets;\n  \n  const [source, medium] = (sessionSourceMedium || ' / ').split(' / ');\n  \n  return JSON.stringify({\n    date: date || dateYesterday,\n    source: source || '(direct)',\n    medium: medium || '(none)',\n    campaign: campaignName || '(not set)',\n    device_category: deviceCategory || 'desktop',\n    country: country || 'unknown',\n    event_name: eventName || 'session_start',\n    sessions: Math.round(sessions),\n    users: Math.round(totalUsers),\n    new_users: Math.round(newUsers),\n    event_count: Math.round(eventCount),\n    conversions: Math.round(conversions),\n    revenue: revenue,\n    market: 'global',\n    platform: 'ga4',\n    synced_at: new Date().toISOString().replace('T', ' ').replace('Z', '')\n  });\n});\n\nreturn [{ json: { rows_json: rows.join('\\n'), row_count: rows.length, source: 'ga4' } }];"
+      },
+      "id": "transform-ga4-rows",
+      "name": "Transform GA4 → CH Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// YM Logs API is async — response contains request_id\n// Poll until status = 'processed', then download\n// For simplicity in n8n, we use a Wait + HTTP polling pattern\n// In production, add a Wait node + retry loop\nconst ymResponse = $input.first().json;\nconst requestId = ymResponse?.log_request?.request_id;\nconst counterId = process.env.YM_COUNTER_ID;\n\nif (!requestId) {\n  return [{ json: { ym_rows_json: '', row_count: 0, source: 'ym', error: 'no_request_id' } }];\n}\n\nreturn [{\n  json: {\n    ym_request_id: requestId,\n    ym_status_url: `https://api-metrika.yandex.net/management/v1/counter/${counterId}/logrequest/${requestId}`,\n    ym_download_url: `https://api-metrika.yandex.net/management/v1/counter/${counterId}/logrequest/${requestId}/download`,\n    date_yesterday: $('compute-date-range').first().json.date_yesterday\n  }\n}];"
+      },
+      "id": "ym-extract-request-id",
+      "name": "YM — Extract Request ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 400]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.ym_download_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=OAuth {{ $env.YM_OAUTH_TOKEN }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "ym-download-log",
+      "name": "YM — Download Log TSV",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse YM TSV log and convert to ClickHouse sessions rows\nconst tsvBody = $input.first().json.data || '';\nconst dateYesterday = $('compute-date-range').first().json.date_yesterday;\n\nif (!tsvBody || typeof tsvBody !== 'string') {\n  return [{ json: { ym_rows_json: '', row_count: 0, source: 'ym' } }];\n}\n\nconst lines = tsvBody.trim().split('\\n');\nif (lines.length < 2) {\n  return [{ json: { ym_rows_json: '', row_count: 0, source: 'ym' } }];\n}\n\nconst headers = lines[0].split('\\t');\nconst dataLines = lines.slice(1);\n\nconst rows = dataLines.map(line => {\n  const cols = line.split('\\t');\n  const rec = {};\n  headers.forEach((h, i) => { rec[h] = cols[i] || ''; });\n  \n  return JSON.stringify({\n    date: rec['ym:s:date'] || dateYesterday,\n    source: rec['ym:s:lastTrafficSource'] || 'direct',\n    medium: 'organic',\n    campaign: rec['ym:s:lastCampaignName'] || '(not set)',\n    device_category: rec['ym:s:deviceCategory'] || 'desktop',\n    country: rec['ym:s:regionCountry'] || 'Russia',\n    event_name: 'session',\n    sessions: 1,\n    users: 1,\n    new_users: 0,\n    event_count: parseInt(rec['ym:s:pageViews'] || '1'),\n    conversions: (rec['ym:s:goalsID'] || '').length > 0 ? 1 : 0,\n    revenue: 0,\n    market: 'ru',\n    platform: 'yandex_metrica',\n    synced_at: new Date().toISOString().replace('T', ' ').replace('Z', '')\n  });\n}).filter(Boolean);\n\nreturn [{ json: { ym_rows_json: rows.join('\\n'), row_count: rows.length, source: 'ym' } }];"
+      },
+      "id": "transform-ym-rows",
+      "name": "Transform YM → CH Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 400]
+    },
+    {
+      "parameters": {
+        "url": "=http://{{ $env.CLICKHOUSE_HOST }}:{{ $env.CLICKHOUSE_PORT }}/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-ClickHouse-User",
+              "value": "={{ $env.CLICKHOUSE_USER }}"
+            },
+            {
+              "name": "X-ClickHouse-Key",
+              "value": "={{ $env.CLICKHOUSE_PASSWORD }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/x-ndjson",
+        "body": "={{ $('transform-ga4-rows').first().json.rows_json }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "=INSERT INTO {{ $env.CLICKHOUSE_DB }}.sessions FORMAT JSONEachRow"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "id": "insert-ch-ga4-sessions",
+      "name": "ClickHouse — Insert GA4 sessions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 200]
+    },
+    {
+      "parameters": {
+        "url": "=http://{{ $env.CLICKHOUSE_HOST }}:{{ $env.CLICKHOUSE_PORT }}/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-ClickHouse-User",
+              "value": "={{ $env.CLICKHOUSE_USER }}"
+            },
+            {
+              "name": "X-ClickHouse-Key",
+              "value": "={{ $env.CLICKHOUSE_PASSWORD }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/x-ndjson",
+        "body": "={{ $('transform-ym-rows').first().json.ym_rows_json }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "=INSERT INTO {{ $env.CLICKHOUSE_DB }}.sessions FORMAT JSONEachRow"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": { "response": { "neverError": true } }
+        }
+      },
+      "id": "insert-ch-ym-sessions",
+      "name": "ClickHouse — Insert YM sessions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=UPDATE jobs SET status = 'done', completed_at = NOW(), rows_synced = {{ $('transform-ga4-rows').first().json.row_count + $('transform-ym-rows').first().json.row_count }} WHERE job_type = 'warehouse_sync' AND job_date = '{{ $('compute-date-range').first().json.date_yesterday }}'",
+        "options": {}
+      },
+      "id": "log-job-done",
+      "name": "PG — Log Job Done",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2220, 300],
+      "credentials": {
+        "postgres": {
+          "id": "postgres-analytics-creds",
+          "name": "Analytics PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule — daily 03:00 MSK": {
+      "main": [
+        [{ "node": "Compute Date Range", "type": "main", "index": 0 }]
+      ]
+    },
+    "Compute Date Range": {
+      "main": [
+        [
+          { "node": "PG — Log Job Start", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "PG — Log Job Start": {
+      "main": [
+        [
+          { "node": "Build GA4 Data API Request", "type": "main", "index": 0 },
+          { "node": "Build YM Logs API Request", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Build GA4 Data API Request": {
+      "main": [
+        [{ "node": "GA4 Auth Prep", "type": "main", "index": 0 }]
+      ]
+    },
+    "GA4 Auth Prep": {
+      "main": [
+        [{ "node": "GA4 Data API — runReport", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build YM Logs API Request": {
+      "main": [
+        [{ "node": "YM Logs API — Create Request", "type": "main", "index": 0 }]
+      ]
+    },
+    "GA4 Data API — runReport": {
+      "main": [
+        [{ "node": "Transform GA4 → CH Rows", "type": "main", "index": 0 }]
+      ]
+    },
+    "YM Logs API — Create Request": {
+      "main": [
+        [{ "node": "YM — Extract Request ID", "type": "main", "index": 0 }]
+      ]
+    },
+    "Transform GA4 → CH Rows": {
+      "main": [
+        [{ "node": "ClickHouse — Insert GA4 sessions", "type": "main", "index": 0 }]
+      ]
+    },
+    "YM — Extract Request ID": {
+      "main": [
+        [{ "node": "YM — Download Log TSV", "type": "main", "index": 0 }]
+      ]
+    },
+    "YM — Download Log TSV": {
+      "main": [
+        [{ "node": "Transform YM → CH Rows", "type": "main", "index": 0 }]
+      ]
+    },
+    "Transform YM → CH Rows": {
+      "main": [
+        [{ "node": "ClickHouse — Insert YM sessions", "type": "main", "index": 0 }]
+      ]
+    },
+    "ClickHouse — Insert GA4 sessions": {
+      "main": [
+        [{ "node": "PG — Log Job Done", "type": "main", "index": 0 }]
+      ]
+    },
+    "ClickHouse — Insert YM sessions": {
+      "main": [
+        [{ "node": "PG — Log Job Done", "type": "main", "index": 1 }]
+      ]
+    }
+  }
+}

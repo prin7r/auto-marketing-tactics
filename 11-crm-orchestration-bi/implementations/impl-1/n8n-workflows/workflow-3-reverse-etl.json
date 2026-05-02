@@ -1,0 +1,339 @@
+{
+  "name": "CRM — 3. Reverse ETL (Warehouse → CRM property push)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 6
+            }
+          ]
+        }
+      },
+      "id": "schedule-retl",
+      "name": "Schedule — every 6 hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Pull enriched account metrics from mart layer (Postgres / Snowflake stub)\n-- In production: run against Snowflake MART schema via dbt\nSELECT\n  a.crm_contact_id_hubspot,\n  a.crm_lead_id_amocrm,\n  a.crm_lead_id_bitrix24,\n  a.company_domain,\n  a.company_name,\n  a.employee_band,\n  a.arr_usd,\n  a.arr_rub,\n  a.churn_risk_score,\n  a.health_score,\n  a.product_engagement_score,\n  a.last_login_at,\n  a.features_adopted,\n  a.nps_score,\n  a.lifecycle_stage,\n  a.last_synced_to_crm_at\nFROM mart_account_360 a\nWHERE a.updated_at > NOW() - INTERVAL '7 hours'  -- delta sync\n  AND (\n    a.churn_risk_score IS NOT NULL\n    OR a.health_score IS NOT NULL\n    OR a.product_engagement_score IS NOT NULL\n  )\nORDER BY a.updated_at DESC\nLIMIT 500;",
+        "options": {}
+      },
+      "id": "fetch-warehouse-delta",
+      "name": "Fetch Warehouse Delta (mart_account_360)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-rows",
+              "leftValue": "={{ $json.company_domain }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-has-rows",
+      "name": "Any rows to sync?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-hubspot-id",
+              "leftValue": "={{ $json.crm_contact_id_hubspot }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "branch-has-hubspot",
+      "name": "Has HubSpot contact ID?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 200]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $json.crm_contact_id_hubspot }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.HUBSPOT_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "properties",
+              "value": "={{ JSON.stringify({ churn_risk_score: String($json.churn_risk_score || ''), health_score: String($json.health_score || ''), product_engagement_score: String($json.product_engagement_score || ''), lifecycle_stage: $json.lifecycle_stage || '', last_product_login: $json.last_login_at || '', features_adopted_count: String($json.features_adopted || ''), nps_score: String($json.nps_score || '') }) }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 8000,
+          "continueOnFail": true,
+          "response": { "response": { "responseFormat": "json" } }
+        }
+      },
+      "id": "hubspot-property-patch",
+      "name": "HubSpot PATCH Contact Properties (v3)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 100]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-amo-id",
+              "leftValue": "={{ $json.crm_lead_id_amocrm }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "branch-has-amo",
+      "name": "Has amoCRM lead ID?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.AMOCRM_SUBDOMAIN }}.amocrm.ru/api/v4/leads/notes",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.AMOCRM_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "",
+              "value": "={{ JSON.stringify([{ entity_id: parseInt($json.crm_lead_id_amocrm), note_type: 'common', params: { text: `[BI Sync] Churn Risk: ${$json.churn_risk_score || 'n/a'} | Health: ${$json.health_score || 'n/a'} | Engagement: ${$json.product_engagement_score || 'n/a'} | Stage: ${$json.lifecycle_stage || 'n/a'} | NPS: ${$json.nps_score || 'n/a'}` } }]) }}"
+            }
+          ]
+        },
+        "options": { "timeout": 8000, "continueOnFail": true }
+      },
+      "id": "amocrm-note-bi",
+      "name": "amoCRM — BI Note Update (v4)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-bitrix-id",
+              "leftValue": "={{ $json.crm_lead_id_bitrix24 }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "branch-has-bitrix",
+      "name": "Has Bitrix24 lead ID?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 600]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.BITRIX24_WEBHOOK_INBOUND + 'crm.lead.update.json' }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "id", "value": "={{ $json.crm_lead_id_bitrix24 }}" },
+            {
+              "name": "fields[UF_CRM_CHURN_SCORE]",
+              "value": "={{ String($json.churn_risk_score || '') }}"
+            },
+            {
+              "name": "fields[UF_CRM_HEALTH_SCORE]",
+              "value": "={{ String($json.health_score || '') }}"
+            },
+            {
+              "name": "fields[UF_CRM_LIFECYCLE]",
+              "value": "={{ $json.lifecycle_stage || '' }}"
+            }
+          ]
+        },
+        "options": { "timeout": 8000, "continueOnFail": true }
+      },
+      "id": "bitrix24-lead-update",
+      "name": "Bitrix24 crm.lead.update",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Optionally trigger Hightouch sync for bulk updates\n// POST /api/v1/syncs/{syncId}/trigger\n// TODO: verify Hightouch API v1 endpoint shape\nconst token = $env.HIGHTOUCH_API_KEY;\nconst syncIds = [\n  $env.HIGHTOUCH_SYNC_ID_HUBSPOT,\n  $env.HIGHTOUCH_SYNC_ID_AMOCRM\n].filter(Boolean);\n\nreturn syncIds.map(id => ({ json: { syncId: id, token } }));"
+      },
+      "id": "prepare-hightouch-triggers",
+      "name": "Prepare Hightouch Sync Triggers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.hightouch.com/api/v1/syncs/{{ $json.syncId }}/trigger",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $json.token }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "fullResync", "value": false }
+          ]
+        },
+        "options": { "timeout": 10000, "continueOnFail": true }
+      },
+      "id": "hightouch-trigger-sync",
+      "name": "Hightouch — Trigger Incremental Sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE mart_account_360\nSET last_synced_to_crm_at = NOW()\nWHERE company_domain = '{{ $('fetch-warehouse-delta').item.json.company_domain }}';\n\nINSERT INTO retl_sync_log (sync_at, rows_processed, source_table)\nVALUES (NOW(), {{ $input.all().length }}, 'mart_account_360');",
+        "options": {}
+      },
+      "id": "log-sync-completion",
+      "name": "Log Sync Completion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1780, 300],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=✅ Reverse ETL sync complete\n\n📊 Rows synced: {{ $('fetch-warehouse-delta').all().length }}\n🕐 Completed: {{ new Date().toISOString() }}\n📡 Sources: mart_account_360 → HubSpot, amoCRM, Bitrix24, Hightouch",
+        "additionalFields": { "parseMode": "HTML" }
+      },
+      "id": "telegram-retl-done",
+      "name": "Telegram — rETL Done",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2000, 300],
+      "credentials": {
+        "telegramApi": { "id": "telegram-bot-creds", "name": "Telegram Bot" }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule — every 6 hours": {
+      "main": [[{ "node": "Fetch Warehouse Delta (mart_account_360)", "type": "main", "index": 0 }]]
+    },
+    "Fetch Warehouse Delta (mart_account_360)": {
+      "main": [[{ "node": "Any rows to sync?", "type": "main", "index": 0 }]]
+    },
+    "Any rows to sync?": {
+      "main": [
+        [
+          { "node": "Has HubSpot contact ID?", "type": "main", "index": 0 },
+          { "node": "Has amoCRM lead ID?", "type": "main", "index": 0 },
+          { "node": "Has Bitrix24 lead ID?", "type": "main", "index": 0 }
+        ],
+        []
+      ]
+    },
+    "Has HubSpot contact ID?": {
+      "main": [
+        [{ "node": "HubSpot PATCH Contact Properties (v3)", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Has amoCRM lead ID?": {
+      "main": [
+        [{ "node": "amoCRM — BI Note Update (v4)", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Has Bitrix24 lead ID?": {
+      "main": [
+        [{ "node": "Bitrix24 crm.lead.update", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "HubSpot PATCH Contact Properties (v3)": {
+      "main": [[{ "node": "Prepare Hightouch Sync Triggers", "type": "main", "index": 0 }]]
+    },
+    "amoCRM — BI Note Update (v4)": {
+      "main": [[{ "node": "Prepare Hightouch Sync Triggers", "type": "main", "index": 0 }]]
+    },
+    "Bitrix24 crm.lead.update": {
+      "main": [[{ "node": "Prepare Hightouch Sync Triggers", "type": "main", "index": 0 }]]
+    },
+    "Prepare Hightouch Sync Triggers": {
+      "main": [[{ "node": "Hightouch — Trigger Incremental Sync", "type": "main", "index": 0 }]]
+    },
+    "Hightouch — Trigger Incremental Sync": {
+      "main": [[{ "node": "Log Sync Completion", "type": "main", "index": 0 }]]
+    },
+    "Log Sync Completion": {
+      "main": [[{ "node": "Telegram — rETL Done", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow"
+  },
+  "staticData": null,
+  "tags": ["crm", "reverse-etl", "warehouse", "hightouch"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1.0.0"
+}

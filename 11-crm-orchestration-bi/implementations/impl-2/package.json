@@ -1,0 +1,37 @@
+{
+  "name": "crm-orchestration-bi-impl2",
+  "version": "1.0.0",
+  "description": "Warehouse-first CRM orchestration: HubSpot + amoCRM + Bitrix24 → Snowflake → Hightouch",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "migrate": "node -e \"import('./src/lib/migrate.js').then(m => m.runMigrations())\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hubspot/api-client": "^12.0.0",
+    "axios": "^1.7.9",
+    "bullmq": "^5.34.0",
+    "fastify": "^5.2.1",
+    "@fastify/cors": "^10.0.2",
+    "@fastify/helmet": "^13.0.1",
+    "ioredis": "^5.4.2",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.13.3",
+    "pino": "^9.6.0",
+    "snowflake-sdk": "^1.14.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/jsonwebtoken": "^9.0.8",
+    "@types/node": "^22.10.7",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}

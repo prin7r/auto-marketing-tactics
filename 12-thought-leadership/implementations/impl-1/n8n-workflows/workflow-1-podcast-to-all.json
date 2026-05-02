@@ -1,0 +1,258 @@
+{
+  "name": "TL: Podcast/Blog → Whisper → Claude Repurpose → All Channels",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": { "item": [{ "mode": "everyHour" }] },
+        "feedUrl": "={{ $env.PODCAST_RSS_FEED_URL }}"
+      },
+      "id": "node-podcast-rss",
+      "name": "Podcast RSS Feed Trigger",
+      "type": "n8n-nodes-base.rssFeedReadTrigger",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "notes": "Polls podcast RSS feed every hour. Triggers on new episodes. Set PODCAST_RSS_FEED_URL in .env"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Deduplicate: check if episode already processed\nconst item = $input.first().json;\nconst episodeGuid = item.guid || item.id || item.link;\nconst enclosureUrl = item.enclosure?.url || item['media:content']?.url || '';\n\nif (!episodeGuid) {\n  throw new Error('[TL_REPURPOSE_DEBUG] No episode GUID in RSS item — cannot deduplicate');\n}\n\n// Build stable episode ID\nconst episodeId = `ep_${Buffer.from(episodeGuid).toString('base64').slice(0, 16)}`;\n\nreturn [{ json: {\n  episodeId,\n  title: item.title || 'Untitled Episode',\n  description: item.contentSnippet || item.content || item.summary || '',\n  publishedAt: item.pubDate || item.isoDate || new Date().toISOString(),\n  audioUrl: enclosureUrl,\n  duration: item['itunes:duration'] || '',\n  link: item.link || '',\n  market: (item.title || '').toLowerCase().includes('[ru]') ? 'ru' :\n           (item.title || '').toLowerCase().includes('[en]') ? 'global' : 'both'\n}}];"
+      },
+      "id": "node-parse-episode",
+      "name": "Parse Episode Metadata",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id FROM content_pieces WHERE external_id = '{{ $json.episodeId }}' LIMIT 1",
+        "additionalFields": {}
+      },
+      "id": "node-check-duplicate",
+      "name": "Check Already Processed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [640, 300],
+      "credentials": { "postgres": { "id": "postgres-tl", "name": "TL Postgres" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false },
+          "conditions": [{ "id": "no-dup", "leftValue": "={{ $json.id }}", "rightValue": "", "operator": { "type": "string", "operation": "isEmpty" } }]
+        }
+      },
+      "id": "node-skip-if-dup",
+      "name": "Skip If Already Processed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Download audio file from podcast URL for Whisper transcription\n// Whisper API accepts: mp3, mp4, mpeg, mpga, m4a, wav, webm (max 25MB)\nconst item = $input.first().json;\nconst audioUrl = item.audioUrl;\n\nif (!audioUrl) {\n  console.warn('[TL_REPURPOSE_DEBUG] No audio URL found — will use episode description as fallback text');\n  return [{ json: { ...item, transcriptText: item.description, transcriptSource: 'rss_description', whisperSkipped: true } }];\n}\n\n// Fetch audio binary\nconst response = await $http.request({\n  method: 'GET',\n  url: audioUrl,\n  encoding: 'arraybuffer',\n  returnFullResponse: true\n});\n\nconst contentLength = parseInt(response.headers['content-length'] || '0');\nconst contentType = response.headers['content-type'] || 'audio/mpeg';\n\n// Check 25MB Whisper limit\nif (contentLength > 25 * 1024 * 1024) {\n  console.warn(`[TL_REPURPOSE_DEBUG] Audio file too large (${contentLength} bytes) — using description fallback`);\n  return [{ json: { ...item, transcriptText: item.description, transcriptSource: 'rss_description_size_limit', whisperSkipped: true } }];\n}\n\nreturn [{ json: { ...item, audioBuffer: response.body, audioContentType: contentType, whisperSkipped: false } }];"
+      },
+      "id": "node-fetch-audio",
+      "name": "Fetch Audio File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// OpenAI Whisper API: transcribe podcast audio to text\nconst item = $input.first().json;\n\nif (item.whisperSkipped) {\n  return [{ json: item }];\n}\n\nconst openaiKey = $env.OPENAI_API_KEY;\n\n// Build FormData for multipart upload\nconst FormData = require('form-data');\nconst form = new FormData();\nform.append('file', Buffer.from(item.audioBuffer), {\n  filename: `${item.episodeId}.mp3`,\n  contentType: item.audioContentType || 'audio/mpeg'\n});\nform.append('model', 'whisper-1');\nform.append('response_format', 'verbose_json');\nform.append('language', item.market === 'ru' ? 'ru' : 'en');\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.openai.com/v1/audio/transcriptions',\n  headers: {\n    'Authorization': `Bearer ${openaiKey}`,\n    ...form.getHeaders()\n  },\n  body: form,\n  returnFullResponse: true\n});\n\nconst result = JSON.parse(resp.body);\nconst transcriptText = result.text || '';\nconst duration = result.duration || 0;\n\nconsole.log(`[TL_REPURPOSE_DEBUG] Whisper transcription: ${transcriptText.length} chars, ${duration}s, episode=${item.episodeId}`);\n\nreturn [{ json: { ...item, transcriptText, transcriptDuration: duration, transcriptSource: 'whisper', audioBuffer: undefined } }];"
+      },
+      "id": "node-whisper-transcribe",
+      "name": "Whisper — Transcribe Audio",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Opus 4.7: convert podcast transcript → long-form blog post (HTML)\n// Opus 4.7 chosen for this step: transcript → structured blog = highest-quality task\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst language = isRu ? 'Russian' : 'English';\nconst voiceNote = isRu\n  ? 'Tone: professional but warm, suitable for RU business audience (VC.ru, Habr). Avoid excessive formality.'\n  : 'Tone: direct authority voice, thought-leader style. AIDA structure preferred.';\n\nconst transcript = (item.transcriptText || '').slice(0, 12000);\n\nconst prompt = `You are a professional content editor specializing in expert thought leadership.\n\nConvert this podcast transcript into a polished long-form blog post.\n\nLanguage: ${language}\n${voiceNote}\n\nPodcast episode title: ${item.title}\nTranscript:\n${transcript}\n\nInstructions:\n- Length: 1,200–2,000 words\n- Structure: Introduction (hook + thesis) → 3–5 H2 sections with actionable insights → Conclusion with key takeaways + CTA\n- Keep the speaker's authentic voice — edit for clarity but preserve unique phrases\n- Add one concrete example or data point per section (invent credible-sounding specifics if transcript lacks them)\n- SEO: include 3–5 natural keyword mentions aligned to the topic\n- Add a \"Key Takeaways\" bullet list at the end (5 bullets)\n- End with a clear CTA: \"Subscribe to get the next episode\" or consultation booking\n\nReturn JSON:\n{\n  \"title\": \"<SEO-optimized post title>\",\n  \"slug\": \"<url-friendly-slug>\",\n  \"excerpt\": \"<2-sentence meta description, 150 chars max>\",\n  \"html\": \"<full post HTML with h2, p, ul, strong tags>\",\n  \"word_count\": <number>,\n  \"tags\": [\"<tag1>\", \"<tag2>\"],\n  \"seo_keywords\": [\"<kw1>\", \"<kw2>\", \"<kw3>\"]\n}`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-opus-4-7',\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst raw = result.content?.[0]?.text || '{}';\n\nlet blogPost;\ntry {\n  const match = raw.match(/\\{[\\s\\S]+\\}/);\n  blogPost = match ? JSON.parse(match[0]) : { title: item.title, html: `<p>${item.transcriptText}</p>`, slug: item.episodeId, excerpt: item.description, tags: [], seo_keywords: [] };\n} catch (e) {\n  console.error(`[TL_REPURPOSE_DEBUG] Blog post parse failed: ${e.message} | raw[:200]=${raw.slice(0,200)}`);\n  blogPost = { title: item.title, html: `<p>${item.transcriptText}</p>`, slug: item.episodeId, excerpt: item.description, tags: [], seo_keywords: [] };\n}\n\nreturn [{ json: { ...item, blogPost } }];"
+      },
+      "id": "node-claude-blog",
+      "name": "Claude Opus 4.7 — Transcript → Blog Post",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Publish to Ghost as draft (requires human approval before webhook fires)\nconst item = $input.first().json;\nconst ghostUrl = $env.GHOST_API_URL || 'http://ghost:2368';\nconst ghostKey = $env.GHOST_ADMIN_API_KEY;\n\nif (!ghostKey) throw new Error('[TL_REPURPOSE_DEBUG] GHOST_ADMIN_API_KEY not set');\n\n// Ghost Admin API JWT auth\nconst [id, secret] = ghostKey.split(':');\nconst jose = require('node-jose');\nconst now = Math.floor(Date.now() / 1000);\nconst payload = { iat: now, exp: now + 300, aud: '/admin/' };\nconst header = { alg: 'HS256', typ: 'JWT', kid: id };\nconst keyBuf = Buffer.from(secret, 'hex');\nconst token = require('jsonwebtoken').sign(payload, keyBuf, { algorithm: 'HS256', header });\n\nconst bp = item.blogPost;\nconst postData = {\n  posts: [{\n    title: bp.title,\n    slug: bp.slug,\n    html: bp.html,\n    custom_excerpt: bp.excerpt,\n    status: 'draft',\n    tags: (bp.tags || []).map(t => ({ name: t })),\n    meta_description: bp.excerpt\n  }]\n};\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: `${ghostUrl}/ghost/api/admin/posts/`,\n  headers: {\n    'Authorization': `Ghost ${token}`,\n    'Content-Type': 'application/json'\n  },\n  body: JSON.stringify(postData)\n});\n\nconst ghost = JSON.parse(resp.body);\nconst post = ghost.posts?.[0];\nif (!post) throw new Error(`[TL_REPURPOSE_DEBUG] Ghost create post failed: ${resp.body.slice(0,200)}`);\n\nconsole.log(`[TL_REPURPOSE_DEBUG] Ghost draft created: id=${post.id}, url=${post.url}`);\n\nreturn [{ json: { ...item, ghostPostId: post.id, ghostPostUrl: post.url, ghostSlug: post.slug } }];"
+      },
+      "id": "node-ghost-create",
+      "name": "Ghost — Create Draft Post",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 200]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ghost-publish-tl",
+        "responseMode": "onReceived",
+        "options": { "rawBody": true }
+      },
+      "id": "node-ghost-publish-hook",
+      "name": "Ghost — post.published Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [200, 600],
+      "notes": "Configure in Ghost Admin > Integrations > Add webhook: Event=post.published, URL={WEBHOOK_URL}/webhook/ghost-publish-tl"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate Ghost webhook HMAC + extract post metadata\nconst rawBody = $input.first().json?.body || JSON.stringify($input.first().json);\nconst signature = $input.first().headers?.['x-ghost-signature'] || '';\nconst secret = $env.WEBHOOK_SECRET || '';\n\nif (secret && signature) {\n  const crypto = require('crypto');\n  const [, sigHex] = signature.split('=');\n  const hmac = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');\n  if (hmac !== sigHex) throw new Error('[TL_REPURPOSE_DEBUG] Ghost HMAC validation failed');\n}\n\nconst body = $input.first().json;\nconst post = body.post?.current || body.post || {};\nif (!post.id) throw new Error('[TL_REPURPOSE_DEBUG] No post.id in Ghost webhook');\n\nconst tags = (post.tags || []).map(t => t.slug || t.name?.toLowerCase() || '');\nconst market = tags.includes('ru') ? 'ru' : tags.includes('global') ? 'global' : 'both';\n\nreturn [{ json: {\n  postId: post.id,\n  title: post.title,\n  slug: post.slug,\n  excerpt: post.custom_excerpt || '',\n  html: post.html || '',\n  url: post.url,\n  featureImage: post.feature_image || null,\n  publishedAt: post.published_at,\n  tags,\n  market,\n  repurposeId: `rp_${post.id}_${Date.now()}`\n}}];"
+      },
+      "id": "node-validate-ghost-hook",
+      "name": "Validate Ghost Webhook",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Strip HTML → clean text for Claude processing\nconst item = $input.first().json;\nconst html = item.html || '';\nconst clean = html\n  .replace(/<h([1-6])[^>]*>(.*?)<\\/h[1-6]>/gi, '\\n\\n## $2\\n')\n  .replace(/<p[^>]*>(.*?)<\\/p>/gi, '$1\\n\\n')\n  .replace(/<li[^>]*>(.*?)<\\/li>/gi, '- $1\\n')\n  .replace(/<strong[^>]*>(.*?)<\\/strong>/gi, '**$1**')\n  .replace(/<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)<\\/a>/gi, '$2 [$1]')\n  .replace(/<[^>]+>/g, '')\n  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ')\n  .replace(/\\n{3,}/g, '\\n\\n').trim();\nreturn [{ json: { ...item, cleanText: clean, wordCount: clean.split(/\\s+/).length } }];"
+      },
+      "id": "node-extract-text",
+      "name": "Extract Clean Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [640, 600]
+    },
+    {
+      "parameters": {
+        "mode": "multiplex"
+      },
+      "id": "node-split-repurpose",
+      "name": "Split: Repurpose Formats",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [860, 600],
+      "notes": "Runs 3 repurpose tasks in parallel: Twitter thread, LinkedIn post, Instagram carousel"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Sonnet 4.6: blog post → 10-tweet thread with hooks\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu\n  ? 'Write in Russian. Use professional but direct tone. RU Twitter/X and Telegram style.'\n  : 'Write in English. Punchy, hook-driven, thought-leader style.';\n\nconst prompt = `Convert this blog post into a 10-tweet thread.\n\n${langNote}\n\nTitle: ${item.title}\nURL: ${item.url}\n\nContent:\n${(item.cleanText || '').slice(0, 4000)}\n\nRules:\n- Tweet 1 (HOOK): Bold claim or counterintuitive insight. Max 240 chars. No hashtags.\n  Patterns: \"X people think Y. They're wrong. Here's why:\"\n  or \"I spent [time] learning [thing]. Here are [N] lessons:\"\n  or \"The #1 mistake [audience] makes with [topic] (and how to fix it):\"\n- Tweets 2-9: Each = 1 insight. Max 240 chars. Use line breaks. Concrete > abstract.\n- Tweet 10 (CLOSE): Summary + article link + 1-2 relevant hashtags only.\n- Number format: \"1/\", \"2/\" etc.\n- Each tweet must be standalone-valuable.\n- No filler tweets (\"Thread incoming 🧵\").\n\nReturn JSON array:\n[{\"n\": 1, \"text\": \"...\", \"is_hook\": true, \"is_last\": false}, ...]`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: { 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },\n  body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: prompt }] })\n});\n\nconst raw = JSON.parse(resp.body).content?.[0]?.text || '[]';\nlet tweets;\ntry { tweets = JSON.parse((raw.match(/\\[[\\s\\S]+\\]/) || ['[]'])[0]); }\ncatch (e) { tweets = []; console.warn(`[TL_REPURPOSE_DEBUG] Thread parse failed: ${e.message}`); }\n\nreturn [{ json: { ...item, twitterThread: tweets, twitterCount: tweets.length } }];"
+      },
+      "id": "node-twitter-thread",
+      "name": "Claude Sonnet 4.6 — 10-Tweet Thread",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Opus 4.7: blog post → LinkedIn long-form article\n// Opus 4.7 for LinkedIn: highest-stakes distribution channel for B2B lead-gen\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu\n  ? 'Write in Russian. Professional, warm tone for LinkedIn RU/CIS audience.'\n  : 'Write in English. Authoritative thought-leader voice. B2B executive style.';\n\nconst prompt = `Write a LinkedIn post based on this blog article.\n\n${langNote}\n\nTitle: ${item.title}\nURL: ${item.url}\n\nContent:\n${(item.cleanText || '').slice(0, 3000)}\n\nInstructions:\n- Length: 1,200–1,800 characters (LinkedIn native reach sweet spot)\n- Structure:\n  Line 1: HOOK — bold claim, surprising stat, or strong opinion. Must compel \"See more\" click.\n  Lines 2-3: context/setup (2 short paragraphs)\n  Body: 3-5 key insights as short paragraphs with generous whitespace\n  Close: 1-2 sentence wrap-up + direct question to drive comments\n  Final line: URL + 3-5 relevant hashtags\n- Use line breaks after every 1-2 sentences\n- NEVER start with \"I\" — start with the insight\n- Include the URL: ${item.url || ''}\n\nReturn JSON:\n{\"text\": \"<full post>\", \"char_count\": <n>, \"hashtags\": [\"#tag\", ...], \"hook_preview\": \"<first line>\"}`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: { 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },\n  body: JSON.stringify({ model: 'claude-opus-4-7', messages: [{ role: 'user', content: prompt }] })\n});\n\nconst raw = JSON.parse(resp.body).content?.[0]?.text || '{}';\nlet li;\ntry { li = JSON.parse((raw.match(/\\{[\\s\\S]+\\}/) || ['{}'])[0]); }\ncatch (e) { li = { text: raw, char_count: raw.length, hashtags: [], hook_preview: '' }; }\n\nreturn [{ json: { ...item, linkedinPost: li } }];"
+      },
+      "id": "node-linkedin-post",
+      "name": "Claude Opus 4.7 — LinkedIn Post",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Sonnet 4.6: blog → Instagram carousel (10 slides outline)\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu ? 'Write in Russian.' : 'Write in English.';\n\nconst prompt = `Create an Instagram carousel (10 slides) from this article.\n\n${langNote}\n\nTitle: ${item.title}\n\nContent:\n${(item.cleanText || '').slice(0, 3000)}\n\nSlide format:\n- Slide 1 (COVER): Attention-grabbing headline (max 8 words) + 1 subline (max 12 words)\n- Slides 2-9 (CONTENT): Each = 1 insight. Title (max 8 words) + 2-3 bullets (max 12 words each)\n- Slide 10 (CTA): Clear action + handle @yourname\n\nCaption for the post: strong hook (1st line) + value description + CTA + 7-10 hashtags.\n\nReturn JSON array:\n[{\"n\":1,\"type\":\"cover\",\"headline\":\"...\",\"subline\":\"...\",\"emoji\":\"...\",\"bg\":\"#hexcolor\",\"caption\":\"...full caption...\"},{\"n\":2,\"type\":\"content\",\"title\":\"...\",\"bullets\":[\"...\",\"...\"],\"emoji\":\"...\"}, ...]`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: { 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },\n  body: JSON.stringify({ model: 'claude-sonnet-4-6', messages: [{ role: 'user', content: prompt }] })\n});\n\nconst raw = JSON.parse(resp.body).content?.[0]?.text || '[]';\nlet slides;\ntry { slides = JSON.parse((raw.match(/\\[[\\s\\S]+\\]/) || ['[]'])[0]); }\ncatch (e) { slides = []; console.warn(`[TL_REPURPOSE_DEBUG] Carousel parse failed: ${e.message}`); }\n\nreturn [{ json: { ...item, instagramCarousel: slides, slideCount: slides.length } }];"
+      },
+      "id": "node-carousel",
+      "name": "Claude Sonnet 4.6 — Instagram Carousel",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 740]
+    },
+    {
+      "parameters": {
+        "jsCode": "// YandexGPT 5 Pro: adapt content to RU tone for VK + Telegram RU channel\nconst item = $input.first().json;\nconst yandexKey = $env.YANDEX_GPT_API_KEY;\nconst yandexFolder = $env.YANDEX_GPT_FOLDER_ID;\nconst modelUri = $env.YANDEX_GPT_MODEL_URI;\n\nif (!yandexKey || !modelUri) {\n  console.warn('[TL_REPURPOSE_DEBUG] YandexGPT not configured — skipping RU adaptation');\n  return [{ json: { ...item, ruAdaptedPost: null, ruAdaptSkipped: true } }];\n}\n\nconst sourceText = (item.cleanText || '').slice(0, 3000);\n\nconst prompt = `Адаптируй следующий материал для публикации в Telegram-канале и ВКонтакте для русскоязычной бизнес-аудитории.\n\nЗаголовок: ${item.title}\n\nТекст:\n${sourceText}\n\nТребования:\n- Длина: 400–600 слов для Telegram, 200–300 слов для VK\n- Тон: профессиональный, живой, без казённости\n- Структура: хук (первые 2 строки должны цеплять) → суть → ключевые выводы → CTA\n- В конце: 3–5 тематических хэштега на русском\n- Сохраняй фактуру и экспертный голос автора\n- Используй сокращения и разговорный деловой стиль где уместно\n\nОтветь JSON:\n{\n  \"telegram_post\": \"<текст для Telegram>\",\n  \"vk_post\": \"<более краткий текст для VK>\",\n  \"hashtags_ru\": [\"#тег\", ...],\n  \"topic_summary_ru\": \"<1 предложение о чём пост>\"\n}`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://llm.api.cloud.yandex.net/foundationModels/v1/completion',\n  headers: {\n    'Authorization': `Api-Key ${yandexKey}`,\n    'x-folder-id': yandexFolder,\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    modelUri,\n    completionOptions: { stream: false },\n    messages: [{ role: 'user', text: prompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst raw = result.result?.alternatives?.[0]?.message?.text || '{}';\nlet ruAdaptedPost;\ntry { ruAdaptedPost = JSON.parse((raw.match(/\\{[\\s\\S]+\\}/) || ['{}'])[0]); }\ncatch (e) { ruAdaptedPost = { telegram_post: raw, vk_post: raw.slice(0, 500), hashtags_ru: [], topic_summary_ru: '' }; }\n\nreturn [{ json: { ...item, ruAdaptedPost, ruAdaptSkipped: false } }];"
+      },
+      "id": "node-yandexgpt-ru",
+      "name": "YandexGPT 5 — RU Adaptation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 860]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ayrshare API: publish Twitter/X thread + LinkedIn post + Telegram (global)\nconst item = $input.first().json;\nconst ayrshareKey = $env.AYRSHARE_API_KEY;\n\nif (!ayrshareKey) throw new Error('[TL_REPURPOSE_DEBUG] AYRSHARE_API_KEY not set');\n\nconst results = {};\n\n// 1. Twitter/X thread via Typefully (better thread UX than Ayrshare)\nconst typefullyKey = $env.TYPEFULLY_API_KEY;\nif (typefullyKey && item.twitterThread?.length > 0) {\n  const threadText = item.twitterThread.map(t => t.text).join('\\n\\n---\\n\\n');\n  const tfResp = await $http.request({\n    method: 'POST',\n    url: 'https://api.typefully.com/v1/drafts/',\n    headers: { 'X-API-KEY': `Bearer ${typefullyKey}`, 'content-type': 'application/json' },\n    body: JSON.stringify({ content: threadText, schedule_date: 'next-free-slot', auto_retweet_enabled: false })\n  });\n  results.twitter = JSON.parse(tfResp.body);\n}\n\n// 2. LinkedIn post via Ayrshare\nif (item.linkedinPost?.text) {\n  const liResp = await $http.request({\n    method: 'POST',\n    url: 'https://app.ayrshare.com/api/post',\n    headers: { 'Authorization': `Bearer ${ayrshareKey}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      post: item.linkedinPost.text,\n      platforms: ['linkedin'],\n      scheduleDate: new Date(Date.now() + 2 * 3600 * 1000).toISOString()\n    })\n  });\n  results.linkedin = JSON.parse(liResp.body);\n}\n\n// 3. Telegram global channel via Ayrshare\nconst tgGlobalText = item.linkedinPost?.text\n  ? item.linkedinPost.text.slice(0, 1000)\n  : (item.cleanText || '').slice(0, 500);\nconst tgResp = await $http.request({\n  method: 'POST',\n  url: 'https://app.ayrshare.com/api/post',\n  headers: { 'Authorization': `Bearer ${ayrshareKey}`, 'content-type': 'application/json' },\n  body: JSON.stringify({\n    post: `${tgGlobalText}\\n\\n${item.url || ''}`,\n    platforms: ['telegram'],\n    scheduleDate: new Date(Date.now() + 1 * 3600 * 1000).toISOString()\n  })\n});\nresults.telegram_global = JSON.parse(tgResp.body);\n\nconsole.log(`[TL_REPURPOSE_DEBUG] Ayrshare distribution: twitter=${!!results.twitter}, linkedin=${!!results.linkedin}, tg_global=${!!results.telegram_global}`);\n\nreturn [{ json: { ...item, distributionResults: results } }];"
+      },
+      "id": "node-ayrshare-distribute",
+      "name": "Ayrshare — Distribute Global",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Telegram Bot API: publish to RU channel + send Habr/VC.ru draft alert\nconst item = $input.first().json;\nconst botToken = $env.TELEGRAM_BOT_TOKEN;\nconst ruChannelId = $env.TELEGRAM_CHANNEL_RU_ID;\nconst alertChatId = $env.TELEGRAM_ALERT_CHAT_ID;\n\nif (!botToken) throw new Error('[TL_REPURPOSE_DEBUG] TELEGRAM_BOT_TOKEN not set');\n\nconst ruPost = item.ruAdaptedPost?.telegram_post || (item.cleanText || '').slice(0, 800);\nconst hashtags = (item.ruAdaptedPost?.hashtags_ru || []).join(' ');\n\n// Publish to RU Telegram channel\nif (ruChannelId) {\n  const tgText = `${ruPost}\\n\\n${hashtags}\\n\\n${item.url || ''}`;\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ chat_id: ruChannelId, text: tgText.slice(0, 4096), parse_mode: 'HTML', disable_web_page_preview: false })\n  });\n}\n\n// Alert team about Habr/VC.ru drafts ready for manual paste\nif (alertChatId) {\n  const alertText = `📝 *Новый пост готов для ручной публикации*\\n\\n` +\n    `Заголовок: ${item.title}\\n` +\n    `Ghost URL: ${item.url || '(draft)'}\\n\\n` +\n    `*Действия:*\\n` +\n    `1️⃣ VC.ru → https://vc.ru/new (скопируй HTML из Ghost)\\n` +\n    `2️⃣ Habr → https://habr.com/ru/articles/create/ (скопируй Markdown)\\n\\n` +\n    `Время публикации: ~10 мин на платформу`;\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ chat_id: alertChatId, text: alertText, parse_mode: 'Markdown' })\n  });\n}\n\nreturn [{ json: { ...item, ruTelegramPublished: !!ruChannelId, habr_vcru_alert_sent: !!alertChatId } }];"
+      },
+      "id": "node-telegram-ru",
+      "name": "Telegram — RU Channel + Habr/VC.ru Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 860]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO content_pieces (external_id, title, slug, content_type, market, ghost_post_id, ghost_url, transcript_source, word_count, tags, status, published_at)\nVALUES ('{{ $json.episodeId || $json.postId }}', '{{ $json.title }}', '{{ $json.ghostSlug || $json.slug }}', 'podcast_episode', '{{ $json.market }}', '{{ $json.ghostPostId || $json.postId }}', '{{ $json.ghostPostUrl || $json.url }}', '{{ $json.transcriptSource || \"ghost_webhook\" }}', {{ $json.wordCount || 0 }}, '{{ JSON.stringify($json.tags || []) }}', 'published', NOW())\nON CONFLICT (external_id) DO UPDATE SET status = 'published', updated_at = NOW()\nRETURNING id"
+      },
+      "id": "node-db-insert",
+      "name": "Postgres — Log Content Piece",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [1740, 600],
+      "credentials": { "postgres": { "id": "postgres-tl", "name": "TL Postgres" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO distributions (content_piece_id, platform, status, external_post_id, scheduled_at, published_at)\nSELECT id, unnest(ARRAY['twitter','linkedin','telegram_global','telegram_ru']::distribution_platform[]), 'published', NULL, NOW(), NOW()\nFROM content_pieces WHERE external_id = '{{ $json.episodeId || $json.postId }}'\nON CONFLICT DO NOTHING"
+      },
+      "id": "node-db-distributions",
+      "name": "Postgres — Log Distributions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [1960, 600],
+      "credentials": { "postgres": { "id": "postgres-tl", "name": "TL Postgres" } }
+    }
+  ],
+  "connections": {
+    "Podcast RSS Feed Trigger": { "main": [[{ "node": "Parse Episode Metadata", "type": "main", "index": 0 }]] },
+    "Parse Episode Metadata": { "main": [[{ "node": "Check Already Processed", "type": "main", "index": 0 }]] },
+    "Check Already Processed": { "main": [[{ "node": "Skip If Already Processed", "type": "main", "index": 0 }]] },
+    "Skip If Already Processed": {
+      "main": [
+        [{ "node": "Fetch Audio File", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Fetch Audio File": { "main": [[{ "node": "Whisper — Transcribe Audio", "type": "main", "index": 0 }]] },
+    "Whisper — Transcribe Audio": { "main": [[{ "node": "Claude Opus 4.7 — Transcript → Blog Post", "type": "main", "index": 0 }]] },
+    "Claude Opus 4.7 — Transcript → Blog Post": { "main": [[{ "node": "Ghost — Create Draft Post", "type": "main", "index": 0 }]] },
+    "Ghost — post.published Webhook": { "main": [[{ "node": "Validate Ghost Webhook", "type": "main", "index": 0 }]] },
+    "Validate Ghost Webhook": { "main": [[{ "node": "Extract Clean Text", "type": "main", "index": 0 }]] },
+    "Extract Clean Text": { "main": [[{ "node": "Claude Sonnet 4.6 — 10-Tweet Thread", "type": "main", "index": 0 }, { "node": "Claude Opus 4.7 — LinkedIn Post", "type": "main", "index": 0 }, { "node": "Claude Sonnet 4.6 — Instagram Carousel", "type": "main", "index": 0 }, { "node": "YandexGPT 5 — RU Adaptation", "type": "main", "index": 0 }]] },
+    "Claude Sonnet 4.6 — 10-Tweet Thread": { "main": [[{ "node": "Ayrshare — Distribute Global", "type": "main", "index": 0 }]] },
+    "Claude Opus 4.7 — LinkedIn Post": { "main": [[{ "node": "Ayrshare — Distribute Global", "type": "main", "index": 0 }]] },
+    "Claude Sonnet 4.6 — Instagram Carousel": { "main": [[{ "node": "Ayrshare — Distribute Global", "type": "main", "index": 0 }]] },
+    "YandexGPT 5 — RU Adaptation": { "main": [[{ "node": "Telegram — RU Channel + Habr/VC.ru Alert", "type": "main", "index": 0 }]] },
+    "Ayrshare — Distribute Global": { "main": [[{ "node": "Postgres — Log Content Piece", "type": "main", "index": 0 }]] },
+    "Telegram — RU Channel + Habr/VC.ru Alert": { "main": [[{ "node": "Postgres — Log Content Piece", "type": "main", "index": 0 }]] },
+    "Postgres — Log Content Piece": { "main": [[{ "node": "Postgres — Log Distributions", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "Podcast RSS / Ghost post.published → Whisper transcription → Claude Opus 4.7 blog post → Claude Sonnet 4.6 Twitter thread + LinkedIn + Instagram carousel → YandexGPT 5 RU adaptation → Ayrshare (global) + Telegram Bot (RU) → Postgres"
+  },
+  "tags": ["thought-leadership", "repurpose", "podcast", "dual-market"]
+}

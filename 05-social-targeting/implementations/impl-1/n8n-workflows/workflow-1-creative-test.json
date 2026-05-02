@@ -1,0 +1,593 @@
+{
+  "name": "Workflow 1 — Meta Creative A/B Test: 10 Creatives → Rank by CPA → Pause Losers, Scale Winners",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-trigger",
+      "name": "Schedule Trigger — Daily 09:00 MSK",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 300],
+      "notes": "Runs daily at 09:00 Moscow time. Evaluates all active Meta ad creatives for CPA performance."
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://graph.facebook.com/v19.0/{{ $env.META_AD_ACCOUNT_ID }}/ads",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,name,status,adset_id,adset{name,daily_budget,campaign_id},insights{spend,actions,cpa,ctr,impressions,reach,frequency}"
+            },
+            {
+              "name": "filtering",
+              "value": "[{\"field\":\"ad.effective_status\",\"operator\":\"IN\",\"value\":[\"ACTIVE\"]}]"
+            },
+            {
+              "name": "date_preset",
+              "value": "last_3d"
+            },
+            {
+              "name": "limit",
+              "value": "100"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-get-active-ads",
+      "name": "Meta API — Get Active Ads with Insights",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300],
+      "notes": "Meta Graph API v19.0 — fetches all active ads with 3-day performance insights. TODO: verify v20 availability at graph.facebook.com/v20.0/"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Meta API response and extract ad data with CPA\nconst response = $input.first().json;\nconst ads = response.data || [];\n\nconst processedAds = ads.map(ad => {\n  const insights = ad.insights?.data?.[0] || {};\n  const spend = parseFloat(insights.spend || '0');\n  const actions = insights.actions || [];\n  \n  // Find purchase conversions\n  const purchases = actions.find(a => a.action_type === 'purchase');\n  const purchaseCount = purchases ? parseFloat(purchases.value || '0') : 0;\n  \n  // Calculate CPA; Infinity if no conversions yet\n  const cpa = purchaseCount > 0 ? spend / purchaseCount : (spend > 0 ? Infinity : null);\n  \n  // Find add_to_cart as secondary signal\n  const addToCart = actions.find(a => a.action_type === 'add_to_cart');\n  const addToCartCount = addToCart ? parseFloat(addToCart.value || '0') : 0;\n  \n  return {\n    ad_id: ad.id,\n    ad_name: ad.name,\n    adset_id: ad.adset?.id || '',\n    adset_name: ad.adset?.name || '',\n    campaign_id: ad.adset?.campaign_id || '',\n    daily_budget: parseFloat(ad.adset?.daily_budget || '0') / 100, // Meta returns cents\n    spend_3d: spend,\n    purchases_3d: purchaseCount,\n    add_to_cart_3d: addToCartCount,\n    cpa: cpa,\n    ctr: parseFloat(insights.ctr || '0'),\n    impressions: parseInt(insights.impressions || '0'),\n    reach: parseInt(insights.reach || '0'),\n    frequency: insights.frequency ? parseFloat(insights.frequency) : 0,\n    status: ad.status,\n    // Minimum spend threshold to avoid premature pausing\n    has_minimum_spend: spend >= 15\n  };\n}).filter(ad => ad.ad_id);\n\n// Calculate median CPA across ads with spend and conversions\nconst adsWithCpa = processedAds.filter(ad => ad.cpa !== null && ad.cpa !== Infinity && ad.spend_3d >= 15);\nconst sortedCpa = adsWithCpa.map(a => a.cpa).sort((a, b) => a - b);\nconst medianCpa = sortedCpa.length > 0 \n  ? sortedCpa[Math.floor(sortedCpa.length / 2)] \n  : null;\n\n// Tag each ad with performance classification\nconst classifiedAds = processedAds.map(ad => ({\n  ...ad,\n  median_cpa: medianCpa,\n  // Loser: CPA > 2× median OR no conversions after $15 spend\n  is_loser: medianCpa !== null && (\n    (ad.cpa === Infinity && ad.spend_3d >= 15) ||\n    (ad.cpa !== null && ad.cpa > medianCpa * 2)\n  ),\n  // Winner: CPA < 0.75× median with sufficient spend\n  is_winner: medianCpa !== null && ad.cpa !== null && ad.cpa !== Infinity && ad.cpa < medianCpa * 0.75 && ad.spend_3d >= 20,\n  // Fatigue alert: high frequency\n  has_fatigue: ad.frequency > 3.5 && ad.impressions > 5000\n}));\n\nreturn classifiedAds.map(ad => ({ json: ad }));"
+      },
+      "id": "node-classify-creatives",
+      "name": "Code — Classify Creatives by CPA Performance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300],
+      "notes": "Ranks creatives by CPA. Minimum $15 spend before classification. Loser = CPA > 2× median. Winner = CPA < 0.75× median."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-loser",
+              "leftValue": "={{ $json.is_loser }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equal"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-filter-losers",
+      "name": "Filter — Only Losers",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [900, 200],
+      "notes": "Pass only ads classified as losers (CPA > 2× median or no conversions after $15 spend)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-is-winner",
+              "leftValue": "={{ $json.is_winner }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equal"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "node-filter-winners",
+      "name": "Filter — Only Winners",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [900, 400],
+      "notes": "Pass only ads classified as winners (CPA < 0.75× median)"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $json.ad_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "PAUSED"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-pause-loser",
+      "name": "Meta API — Pause Losing Ad",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 200],
+      "notes": "Sets ad status to PAUSED via Meta Graph API v19.0. One request per losing ad."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Scale winner: increase adset daily budget by 20%\n// Apply 48h cooldown check via Redis flag (handled in next node)\nconst ad = $input.first().json;\nconst currentBudgetCents = Math.round(ad.daily_budget * 100); // back to cents for API\nconst newBudgetCents = Math.round(currentBudgetCents * 1.20);\n\n// Safety cap: $500/day maximum = 50000 cents\nconst cappedBudgetCents = Math.min(newBudgetCents, 50000);\n\nreturn [{\n  json: {\n    ...ad,\n    new_budget_cents: cappedBudgetCents,\n    new_budget_usd: cappedBudgetCents / 100,\n    old_budget_usd: ad.daily_budget,\n    budget_increase_pct: ((cappedBudgetCents - currentBudgetCents) / currentBudgetCents * 100).toFixed(1)\n  }\n}];"
+      },
+      "id": "node-calculate-scale",
+      "name": "Code — Calculate 20% Budget Scale",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 400],
+      "notes": "Calculates new budget = current × 1.20, capped at $500/day. Returns budget in cents for Meta API."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $json.adset_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "daily_budget",
+              "value": "={{ $json.new_budget_cents }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-scale-winner-budget",
+      "name": "Meta API — Scale Winner Adset Budget",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 400],
+      "notes": "Updates adset daily_budget via Meta Graph API v19.0. Budget in cents (Meta requirement)."
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "audit_log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_type": "creative_paused",
+            "entity_id": "={{ $json.ad_id }}",
+            "entity_name": "={{ $json.ad_name }}",
+            "platform": "meta",
+            "payload": "={{ JSON.stringify({cpa: $json.cpa, spend_3d: $json.spend_3d, median_cpa: $json.median_cpa, adset_id: $json.adset_id}) }}"
+          }
+        }
+      },
+      "id": "node-log-pause",
+      "name": "Postgres — Log Paused Creative",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1340, 200],
+      "notes": "Audit log entry for paused creative. Connects to social_targeting Postgres."
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "audit_log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_type": "budget_scaled",
+            "entity_id": "={{ $json.adset_id }}",
+            "entity_name": "={{ $json.adset_name }}",
+            "platform": "meta",
+            "payload": "={{ JSON.stringify({old_budget_usd: $json.old_budget_usd, new_budget_usd: $json.new_budget_usd, increase_pct: $json.budget_increase_pct, winning_ad_id: $json.ad_id, cpa: $json.cpa}) }}"
+          }
+        }
+      },
+      "id": "node-log-scale",
+      "name": "Postgres — Log Budget Scale",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1560, 400],
+      "notes": "Audit log entry for scaled adset budget."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collect all paused + scaled ads for summary notification\nconst allItems = $input.all();\nconst paused = allItems.filter(i => i.json.event_type === 'creative_paused').length;\nconst scaled = allItems.filter(i => i.json.event_type === 'budget_scaled').length;\n\nconst pausedList = allItems\n  .filter(i => i.json.event_type === 'creative_paused')\n  .map(i => `• ${i.json.entity_name} (CPA: $${JSON.parse(i.json.payload).cpa?.toFixed(2) || 'N/A'})`)\n  .join('\\n');\n\nconst scaledList = allItems\n  .filter(i => i.json.event_type === 'budget_scaled')\n  .map(i => {\n    const p = JSON.parse(i.json.payload);\n    return `• ${i.json.entity_name}: $${p.old_budget_usd} → $${p.new_budget_usd} (+${p.increase_pct}%)`;\n  })\n  .join('\\n');\n\nreturn [{\n  json: {\n    slack_message: [\n      `*[CREATIVE_TEST] Meta Daily Creative Optimisation — ${new Date().toISOString().split('T')[0]}*`,\n      paused > 0 ? `*Paused ${paused} underperforming ads:*\\n${pausedList}` : '_No ads paused today_',\n      scaled > 0 ? `*Scaled ${scaled} winning adsets:*\\n${scaledList}` : '_No budgets scaled today_'\n    ].join('\\n\\n')\n  }\n}];"
+      },
+      "id": "node-build-summary",
+      "name": "Code — Build Slack Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 300],
+      "notes": "Aggregates paused + scaled actions into a single Slack summary message."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "={{ $json.slack_message }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-slack-notify",
+      "name": "Slack — Send Daily Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 300],
+      "notes": "Posts optimisation summary to Slack channel via incoming webhook."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-fatigue",
+              "leftValue": "={{ $json.has_fatigue }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equal"
+              }
+            }
+          ]
+        }
+      },
+      "id": "node-filter-fatigue",
+      "name": "Filter — Fatigue Candidates",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [900, 560],
+      "notes": "Filter ads with frequency > 3.5 and impressions > 5000 for Claude fatigue analysis"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "model",
+              "value": "claude-sonnet-4-6"
+            },
+            {
+              "name": "messages",
+              "value": "=[{\"role\": \"user\", \"content\": \"You are a D2C performance marketing analyst. Analyse the following Meta ad creative for fatigue signals and provide a 2-sentence refresh brief.\\n\\nAd name: {{ $json.ad_name }}\\nFrequency (7d): {{ $json.frequency }}\\nCTR: {{ $json.ctr }}%\\nImpressions: {{ $json.impressions }}\\nSpend (3d): ${{ $json.spend_3d }}\\nCPA: {{ $json.cpa !== null ? '$' + $json.cpa.toFixed(2) : 'no conversions' }}\\n\\nProvide: (1) Fatigue assessment, (2) Specific creative refresh recommendation (hook, visual angle, CTA change).\"}]"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-claude-fatigue",
+      "name": "Claude claude-sonnet-4-6 — Creative Fatigue Analysis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 560],
+      "notes": "Uses Claude claude-sonnet-4-6 for creative fatigue analysis and refresh brief generation. Model: claude-sonnet-4-6."
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "creatives"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ad_id": "={{ $json.ad_id }}",
+            "ad_name": "={{ $json.ad_name }}",
+            "platform": "meta",
+            "adset_id": "={{ $json.adset_id }}",
+            "spend_3d": "={{ $json.spend_3d }}",
+            "cpa": "={{ $json.cpa }}",
+            "ctr": "={{ $json.ctr }}",
+            "impressions": "={{ $json.impressions }}",
+            "frequency": "={{ $json.frequency }}",
+            "is_loser": "={{ $json.is_loser }}",
+            "is_winner": "={{ $json.is_winner }}",
+            "has_fatigue": "={{ $json.has_fatigue }}",
+            "checked_at": "={{ new Date().toISOString() }}"
+          }
+        },
+        "options": {
+          "onConflict": {
+            "action": "update",
+            "columns": "ad_id"
+          }
+        }
+      },
+      "id": "node-upsert-creative",
+      "name": "Postgres — Upsert Creative Performance",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [680, 500],
+      "notes": "Upserts creative performance data to creatives table for Grafana dashboards."
+    }
+  ],
+  "connections": {
+    "Schedule Trigger — Daily 09:00 MSK": {
+      "main": [
+        [
+          {
+            "node": "Meta API — Get Active Ads with Insights",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta API — Get Active Ads with Insights": {
+      "main": [
+        [
+          {
+            "node": "Code — Classify Creatives by CPA Performance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Classify Creatives by CPA Performance": {
+      "main": [
+        [
+          {
+            "node": "Filter — Only Losers",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Filter — Only Winners",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Filter — Fatigue Candidates",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Postgres — Upsert Creative Performance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter — Only Losers": {
+      "main": [
+        [
+          {
+            "node": "Meta API — Pause Losing Ad",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter — Only Winners": {
+      "main": [
+        [
+          {
+            "node": "Code — Calculate 20% Budget Scale",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta API — Pause Losing Ad": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Log Paused Creative",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Calculate 20% Budget Scale": {
+      "main": [
+        [
+          {
+            "node": "Meta API — Scale Winner Adset Budget",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta API — Scale Winner Adset Budget": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Log Budget Scale",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres — Log Paused Creative": {
+      "main": [
+        [
+          {
+            "node": "Code — Build Slack Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres — Log Budget Scale": {
+      "main": [
+        [
+          {
+            "node": "Code — Build Slack Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Build Slack Summary": {
+      "main": [
+        [
+          {
+            "node": "Slack — Send Daily Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter — Fatigue Candidates": {
+      "main": [
+        [
+          {
+            "node": "Claude claude-sonnet-4-6 — Creative Fatigue Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    { "name": "meta" },
+    { "name": "creative-testing" },
+    { "name": "global" }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

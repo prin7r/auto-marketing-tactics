@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.4"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0891b2"/>
+    </marker>
+    <marker id="arr-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#e11d48"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- Google Ads box -->
+  <rect x="30" y="100" width="200" height="90" rx="8" fill="#f0f9ff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="130" y="120" fill="#0891b2" font-size="11" font-weight="700" text-anchor="middle">Google Ads</text>
+  <text x="130" y="136" fill="#475569" font-size="10" text-anchor="middle">googleapis v144</text>
+  <text x="130" y="150" fill="#475569" font-size="10" text-anchor="middle">OAuth2</text>
+  <text x="130" y="168" fill="#64748b" font-size="9" text-anchor="middle">429 backoff</text>
+
+  <!-- Yandex.Direct box -->
+  <rect x="260" y="100" width="200" height="90" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="360" y="120" fill="#ea580c" font-size="11" font-weight="700" text-anchor="middle">Яндекс.Директ</text>
+  <text x="360" y="136" fill="#475569" font-size="10" text-anchor="middle">async report polling</text>
+  <text x="360" y="150" fill="#475569" font-size="10" text-anchor="middle">create → poll 60s → dl</text>
+  <text x="360" y="168" fill="#64748b" font-size="9" text-anchor="middle">up to 30 attempts</text>
+
+  <!-- Arrow to ERID gate -->
+  <line x1="460" y1="145" x2="510" y2="145" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- ERID GATE (rose) -->
+  <rect x="510" y="100" width="150" height="90" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="2"/>
+  <text x="585" y="120" fill="#e11d48" font-size="11" font-weight="700" text-anchor="middle">ФЗ-38 ERID</text>
+  <text x="585" y="136" fill="#334155" font-size="10" text-anchor="middle">routes/erid.ts</text>
+  <text x="585" y="152" fill="#e11d48" font-size="10" text-anchor="middle">HTTP 403 if missing</text>
+  <text x="585" y="168" fill="#64748b" font-size="9" text-anchor="middle">utm_medium ppc/cpc/paidsearch</text>
+
+  <!-- Arrow: Google Ads → ERID (dashed if bypass) -->
+  <line x1="230" y1="145" x2="510" y2="145" stroke="#0891b2" stroke-width="1.2" marker-end="url(#arr-cyan)" stroke-dasharray="5 3"/>
+  <!-- Arrow: Yandex → ERID -->
+  <line x1="460" y1="145" x2="510" y2="145" stroke="#ea580c" stroke-width="1.2" marker-end="url(#arr)" stroke-dasharray="5 3"/>
+
+  <!-- Arrow: ERID → BullMQ queue -->
+  <line x1="660" y1="145" x2="700" y2="145" stroke="#e11d48" stroke-width="1.2" marker-end="url(#arr-rose)"/>
+
+  <!-- BullMQ 4-worker pool -->
+  <rect x="700" y="100" width="160" height="230" rx="8" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <text x="780" y="120" fill="#059669" font-size="11" font-weight="700" text-anchor="middle">BullMQ Pool</text>
+  <text x="780" y="134" fill="#64748b" font-size="9" text-anchor="middle">4 workers · ioredis</text>
+  <line x1="708" y1="142" x2="852" y2="142" stroke="#059669" stroke-width="0.5" opacity="0.4"/>
+
+  <circle cx="718" cy="158" r="4" fill="#0891b2"/>
+  <text x="730" y="162" fill="#334155" font-size="10">ads-sync</text>
+  <text x="718" y="172" fill="#64748b" font-size="9">GA + YD delta</text>
+
+  <circle cx="718" cy="190" r="4" fill="#e11d48"/>
+  <text x="730" y="194" fill="#334155" font-size="10">erid-validator</text>
+  <text x="718" y="204" fill="#64748b" font-size="9">ФЗ-38 gate</text>
+
+  <circle cx="718" cy="224" r="4" fill="#d97706"/>
+  <text x="730" y="228" fill="#334155" font-size="10">budget-pacer</text>
+  <text x="718" y="238" fill="#64748b" font-size="9">daily spend cap</text>
+
+  <circle cx="718" cy="260" r="4" fill="#ea580c"/>
+  <text x="730" y="264" fill="#334155" font-size="10">conversion-uploader</text>
+  <text x="718" y="278" fill="#64748b" font-size="9">Enhanced CAPI</text>
+  <text x="718" y="288" fill="#94a3b8" font-size="8">conversions API</text>
+
+  <!-- PostgreSQL -->
+  <rect x="880" y="100" width="190" height="90" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="975" y="120" fill="#7c3aed" font-size="11" font-weight="700" text-anchor="middle">PostgreSQL</text>
+  <line x1="888" y1="128" x2="1062" y2="128" stroke="#7c3aed" stroke-width="0.5" opacity="0.4"/>
+  <text x="888" y="146" fill="#7c3aed" font-size="10" font-weight="700">ads_accounts</text>
+  <text x="888" y="160" fill="#64748b" font-size="9">campaigns · adgroups</text>
+  <text x="888" y="174" fill="#7c3aed" font-size="10" font-weight="700">ads_performance</text>
+  <text x="888" y="186" fill="#64748b" font-size="9">daily metrics · partitioned</text>
+
+  <!-- Arrow: BullMQ → PostgreSQL -->
+  <line x1="860" y1="215" x2="880" y2="215" stroke="#7c3aed" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- cats label -->
+  <rect x="510" y="210" width="150" height="28" rx="4" fill="#f8fafc" stroke="#94a3b8" stroke-width="1"/>
+  <text x="585" y="228" fill="#64748b" font-size="9" text-anchor="middle">applies: cats 03 05 10 14</text>
+
+  <!-- takeaway -->
+  <rect x="30" y="365" width="1040" height="36" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="44" y="387" fill="#e11d48" font-size="10" font-weight="700">TAKEAWAY</text>
+  <text x="108" y="387" fill="#334155" font-size="10">ФЗ-38 ERID is a hard gate (HTTP 403) on all paid channels — no ERID, no traffic on ppc/cpc/paidsearch.</text>
+
+  <!-- legend -->
+  <g font-size="9.5" fill="#475569">
+    <circle cx="44" cy="430" r="4" fill="#0891b2"/><text x="56" y="434">Google Ads</text>
+    <circle cx="158" cy="430" r="4" fill="#ea580c"/><text x="170" y="434">Яндекс.Директ</text>
+    <circle cx="300" cy="430" r="4" fill="#e11d48"/><text x="312" y="434">ФЗ-38 ERID gate</text>
+    <circle cx="420" cy="430" r="4" fill="#059669"/><text x="432" y="434">BullMQ</text>
+    <circle cx="498" cy="430" r="4" fill="#7c3aed"/><text x="510" y="434">PostgreSQL</text>
+  </g>
+
+  <!-- footer bar -->
+  <text x="550" y="602" fill="#64748b" font-size="10" text-anchor="middle">PPC &amp; Contextual — Google Ads OAuth2 v144 · Яндекс.Директ async polling · ФЗ-38 ERID hard gate · BullMQ 4-worker pool</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: s015 · next: s017 · standalone</text>
+</svg>

@@ -1,0 +1,255 @@
+version: "3.9"
+
+# =============================================================================
+# impl-1: Dual-Market Affiliate/Referral Stack
+# Services: n8n · postgres · redis · grafana · partner-portal (Tolt-like OSS stub)
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — canonical data store
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: affiliate_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-affiliate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-affiliate_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/002-views.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-affiliate} -d ${POSTGRES_DB:-affiliate_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - affiliate_net
+
+  # ---------------------------------------------------------------------------
+  # Redis — velocity counters, idempotency keys, postback deduplication
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: affiliate_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - affiliate_net
+
+  # ---------------------------------------------------------------------------
+  # n8n — automation engine: onboarding / postback / payout workflows
+  # ---------------------------------------------------------------------------
+  n8n:
+    image: n8nio/n8n:1.87.2
+    container_name: affiliate_n8n
+    restart: unless-stopped
+    environment:
+      - N8N_BASIC_AUTH_ACTIVE=${N8N_BASIC_AUTH_ACTIVE:-true}
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD:-changeme}
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678/}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:-changeme_32_char_key}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-affiliate_db}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-affiliate}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-changeme}
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - EXECUTIONS_MODE=queue
+      - GENERIC_TIMEZONE=${TZ:-UTC}
+      # Pass-through env vars for use in HTTP Request nodes
+      - IMPACT_ACCOUNT_SID=${IMPACT_ACCOUNT_SID}
+      - IMPACT_AUTH_TOKEN=${IMPACT_AUTH_TOKEN}
+      - IMPACT_PROGRAM_ID=${IMPACT_PROGRAM_ID}
+      - IMPACT_POSTBACK_SECRET=${IMPACT_POSTBACK_SECRET}
+      - ADMITAD_CLIENT_ID=${ADMITAD_CLIENT_ID}
+      - ADMITAD_CLIENT_SECRET=${ADMITAD_CLIENT_SECRET}
+      - ADMITAD_PUBLISHER_ID=${ADMITAD_PUBLISHER_ID}
+      - ADMITAD_POSTBACK_KEY=${ADMITAD_POSTBACK_KEY}
+      - PARTNERSTACK_PUBLIC_KEY=${PARTNERSTACK_PUBLIC_KEY}
+      - PARTNERSTACK_PRIVATE_KEY=${PARTNERSTACK_PRIVATE_KEY}
+      - REFERSION_API_KEY=${REFERSION_API_KEY}
+      - STRIPE_SECRET_KEY=${STRIPE_SECRET_KEY}
+      - YOOKASSA_SHOP_ID=${YOOKASSA_SHOP_ID}
+      - YOOKASSA_SECRET_KEY=${YOOKASSA_SECRET_KEY}
+      - HUBSPOT_ACCESS_TOKEN=${HUBSPOT_ACCESS_TOKEN}
+      - AMOCRM_SUBDOMAIN=${AMOCRM_SUBDOMAIN}
+      - AMOCRM_ACCESS_TOKEN=${AMOCRM_ACCESS_TOKEN}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASS=${SMTP_PASS}
+      - FROM_EMAIL=${FROM_EMAIL}
+      - DATABASE_URL=${DATABASE_URL}
+    ports:
+      - "5678:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n-workflows:/home/node/workflows:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - affiliate_net
+
+  # ---------------------------------------------------------------------------
+  # n8n worker — handles queued workflow executions
+  # ---------------------------------------------------------------------------
+  n8n-worker:
+    image: n8nio/n8n:1.87.2
+    container_name: affiliate_n8n_worker
+    restart: unless-stopped
+    command: worker
+    environment:
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:-changeme_32_char_key}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-affiliate_db}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-affiliate}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-changeme}
+      - QUEUE_BULL_REDIS_HOST=redis
+      - QUEUE_BULL_REDIS_PORT=6379
+      - EXECUTIONS_MODE=queue
+      - GENERIC_TIMEZONE=${TZ:-UTC}
+    depends_on:
+      - n8n
+      - postgres
+      - redis
+    networks:
+      - affiliate_net
+
+  # ---------------------------------------------------------------------------
+  # Grafana — real-time affiliate dashboards (EPC, fraud rate, LTV, payouts)
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.6.0
+    container_name: affiliate_grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-changeme}
+      GF_INSTALL_PLUGINS: grafana-clock-panel,grafana-simple-json-datasource
+      GF_SERVER_ROOT_URL: http://localhost:3001
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "3001:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - affiliate_net
+
+  # ---------------------------------------------------------------------------
+  # Partner Portal — Tolt-like OSS stub (Node/Express lightweight partner dashboard)
+  # Partners: view clicks, conversions, commissions, generate links, request payout
+  # ---------------------------------------------------------------------------
+  partner-portal:
+    image: node:22-alpine
+    container_name: affiliate_portal
+    restart: unless-stopped
+    working_dir: /app
+    command: >
+      sh -c "
+        npm install --silent express pg redis jsonwebtoken cors dotenv &&
+        node -e \"
+          const express = require('express');
+          const { Pool } = require('pg');
+          const redis = require('redis');
+          const jwt = require('jsonwebtoken');
+          const cors = require('cors');
+          const app = express();
+          app.use(cors()); app.use(express.json());
+          const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+          app.get('/health', (_, res) => res.json({ status: 'ok', service: 'partner-portal' }));
+
+          app.post('/api/auth/login', async (req, res) => {
+            const { email, token } = req.body;
+            const r = await pool.query('SELECT id, name, email FROM partners WHERE email=\$1 AND status=\$2', [email, 'active']);
+            if (!r.rows[0]) return res.status(401).json({ error: 'Partner not found' });
+            const jwtToken = jwt.sign({ partnerId: r.rows[0].id }, process.env.PORTAL_SECRET_KEY, { expiresIn: '7d' });
+            res.json({ token: jwtToken, partner: r.rows[0] });
+          });
+
+          const auth = (req, res, next) => {
+            try {
+              req.partner = jwt.verify(req.headers.authorization?.split(' ')[1], process.env.PORTAL_SECRET_KEY);
+              next();
+            } catch { res.status(401).json({ error: 'Unauthorized' }); }
+          };
+
+          app.get('/api/dashboard', auth, async (req, res) => {
+            const pid = req.partner.partnerId;
+            const [partner, stats, recent] = await Promise.all([
+              pool.query('SELECT * FROM partners WHERE id=\$1', [pid]),
+              pool.query('SELECT SUM(amount) as total_earned, SUM(CASE WHEN status=\$2 THEN amount ELSE 0 END) as pending FROM commissions WHERE partner_id=\$1', [pid, 'pending']),
+              pool.query('SELECT * FROM conversions WHERE partner_id=\$1 ORDER BY created_at DESC LIMIT 20', [pid])
+            ]);
+            res.json({ partner: partner.rows[0], stats: stats.rows[0], recent_conversions: recent.rows });
+          });
+
+          app.get('/api/payouts', auth, async (req, res) => {
+            const r = await pool.query('SELECT * FROM payouts WHERE partner_id=\$1 ORDER BY created_at DESC LIMIT 50', [req.partner.partnerId]);
+            res.json(r.rows);
+          });
+
+          app.listen(3000, () => console.log('Partner portal listening on :3000'));
+        \"
+      "
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://affiliate:changeme@postgres:5432/affiliate_db}
+      PORTAL_SECRET_KEY: ${PORTAL_SECRET_KEY:-changeme_portal_jwt_secret}
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - affiliate_net
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  n8n_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  affiliate_net:
+    driver: bridge

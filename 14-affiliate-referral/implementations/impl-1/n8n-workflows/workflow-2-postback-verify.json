@@ -1,0 +1,326 @@
+{
+  "name": "WF-2: Postback Verify — CPA Network Postback → HMAC/IP Verify → Fraud Check → Approve Commission",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "affiliate/postback",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-postback",
+      "name": "Webhook: CPA Network Postback",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [100, 300],
+      "notes": "Receives server-to-server postbacks from Impact, Admitad, CJ, Refersion. Raw body preserved for HMAC."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Idempotency check using Redis\n// Postback deduplication key: network + conversion_id\nconst body = $input.first().json.body || $input.first().json;\nconst headers = $input.first().json.headers || {};\n\n// Detect network from header or query param\nlet network = 'unknown';\nif (headers['x-impact-signature']) network = 'impact';\nelse if (headers['x-admitad-sign'] || body.postback_key) network = 'admitad';\nelse if (headers['x-cj-signature']) network = 'cj';\nelse if (headers['x-refersion-key']) network = 'refersion';\n\nconst conversionId = body.conversion_id || body.action_id || body.order_id || body.transaction_id || body.ref_id;\nif (!conversionId) throw new Error('Missing conversion identifier in postback');\n\nconst idempotencyKey = `postback:${network}:${conversionId}`;\n\nreturn [{\n  json: {\n    network,\n    conversion_id: String(conversionId),\n    idempotency_key: idempotencyKey,\n    raw_body: body,\n    raw_headers: headers,\n    partner_id: body.aff_id || body.publisher_id || body.affiliate_id || body.ref_id || null,\n    order_id: body.order_id || body.transaction_id || conversionId,\n    sale_amount: parseFloat(body.sale_amount || body.revenue || body.amount || '0'),\n    currency: (body.currency || 'USD').toUpperCase(),\n    event_type: body.event_type || body.type || 'sale',\n    ip_address: headers['x-forwarded-for'] || headers['x-real-ip'] || 'unknown',\n    received_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "parse-postback",
+      "name": "Parse & Identify Network",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=http://redis:6379",
+        "options": {}
+      },
+      "id": "redis-dedup-check",
+      "name": "Redis: Check Dedup Key",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [540, 300],
+      "parameters": {
+        "operation": "get",
+        "key": "={{ $json.idempotency_key }}"
+      },
+      "credentials": { "redis": { "id": "redis-main", "name": "Redis Main" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $json }}", "operation": "isEmpty" }]
+        }
+      },
+      "id": "if-not-duplicate-postback",
+      "name": "IF: Not Already Processed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [760, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 200,
+        "responseBody": "={ \"status\": \"duplicate\", \"message\": \"Already processed\" }"
+      },
+      "id": "respond-dedup",
+      "name": "Respond: Duplicate (200 OK)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [760, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// HMAC/IP verification per network\nconst crypto = require('crypto');\nconst data = $input.first().json;\nconst headers = data.raw_headers;\nconst body = data.raw_body;\nconst rawBodyStr = JSON.stringify(body);\n\nlet signatureValid = false;\nlet ipValid = false;\n\n// Known CPA network IP ranges (expand as needed)\n// TODO: maintain updated IP allowlists from each network's documentation\nconst allowedIpRanges = {\n  impact: ['52.', '18.', '34.'],   // AWS ranges Impact uses — verify with Impact support\n  admitad: ['37.140.', '213.248.'], // Admitad server ranges — verify in Admitad docs\n  cj: ['208.', '216.'],             // CJ ranges — verify with CJ support\n  refersion: ['52.', '54.']         // Refersion AWS — verify in Refersion docs\n};\n\nconst ip = data.ip_address;\nconst network = data.network;\n\n// IP validation (permissive for unknown networks)\nconst ranges = allowedIpRanges[network] || [];\nipValid = ranges.length === 0 || ranges.some(prefix => ip.startsWith(prefix));\n\n// HMAC validation per network\nif (network === 'impact') {\n  const signature = headers['x-impact-signature'] || '';\n  const expectedHmac = crypto.createHmac('sha256', process.env.IMPACT_POSTBACK_SECRET || '')\n    .update(rawBodyStr).digest('hex');\n  signatureValid = crypto.timingSafeEqual(\n    Buffer.from(signature, 'hex'),\n    Buffer.from(expectedHmac, 'hex')\n  );\n} else if (network === 'admitad') {\n  // Admitad uses postback_key query param or X-Admitad-Sign header\n  const postbackKey = body.postback_key || headers['x-admitad-sign'] || '';\n  signatureValid = postbackKey === (process.env.ADMITAD_POSTBACK_KEY || '');\n} else if (network === 'cj') {\n  // CJ uses shared secret in webhook signature header\n  // TODO: verify CJ postback signature method (MD5 vs HMAC) in CJ docs\n  const signature = headers['x-cj-signature'] || '';\n  signatureValid = signature.length > 0; // placeholder — implement per CJ spec\n} else if (network === 'refersion') {\n  const key = headers['x-refersion-key'] || '';\n  signatureValid = key === (process.env.REFERSION_WEBHOOK_SECRET || '');\n} else {\n  // Unknown network — reject\n  signatureValid = false;\n  ipValid = false;\n}\n\nreturn [{\n  json: {\n    ...data,\n    signature_valid: signatureValid,\n    ip_valid: ipValid,\n    verification_passed: signatureValid && ipValid,\n    verification_reason: `sig=${signatureValid} ip=${ipValid} network=${network}`\n  }\n}];"
+      },
+      "id": "hmac-ip-verify",
+      "name": "HMAC + IP Verification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [980, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $json.verification_passed }}", "value2": true }]
+        }
+      },
+      "id": "if-verified",
+      "name": "IF: Verification Passed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO fraud_flags (partner_id, conversion_id, network, reason, ip_address, raw_payload, created_at)\nVALUES (\n  '{{ $json.partner_id }}',\n  '{{ $json.conversion_id }}',\n  '{{ $json.network }}',\n  'HMAC_OR_IP_VERIFICATION_FAILED: {{ $json.verification_reason }}',\n  '{{ $json.ip_address }}',\n  '{{ JSON.stringify($json.raw_body) }}',\n  NOW()\n) ON CONFLICT (conversion_id) DO NOTHING;"
+      },
+      "id": "log-bad-postback",
+      "name": "Log Bad Postback → fraud_flags",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1200, 400],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 401,
+        "responseBody": "={ \"status\": \"rejected\", \"reason\": \"Verification failed\" }"
+      },
+      "id": "respond-rejected",
+      "name": "Respond: Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1420, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Velocity fraud check\n// Rule 1: Partner CVR in 24h vs median\n// Rule 2: Same IP multiple conversions\n// Rule 3: Conversion within 60 seconds of click (bot-like)\n// Rule 4: Unusually high sale_amount (outlier)\n\nconst data = $input.first().json;\nconst partnerId = data.partner_id;\nconst saleAmount = data.sale_amount;\n\n// These checks would normally query Postgres/Redis for partner stats.\n// Using passed-in values from query results (connected upstream in real flow).\n// Here we construct the fraud score from available signals.\n\nconst fraudSignals = [];\nlet fraudScore = 0;\n\n// Signal: missing partner_id → suspicious\nif (!partnerId) {\n  fraudSignals.push('missing_partner_id');\n  fraudScore += 30;\n}\n\n// Signal: zero sale amount for a \"sale\" event\nif (data.event_type === 'sale' && saleAmount <= 0) {\n  fraudSignals.push('zero_sale_amount');\n  fraudScore += 25;\n}\n\n// Signal: datacenter IP (simplified check — ASN lookup recommended)\nconst ip = data.ip_address;\nif (ip.startsWith('104.') || ip.startsWith('192.168.') || ip === 'unknown') {\n  fraudSignals.push('suspicious_ip_range');\n  fraudScore += 15;\n}\n\n// Signal: currency mismatch with partner's payout currency\n// (requires partner lookup — done in next DB query node)\n\nconst THRESHOLD = parseInt(process.env.FRAUD_SCORE_THRESHOLD || '70');\nconst requiresAiReview = fraudScore >= 40 && fraudScore < THRESHOLD;\nconst autoReject = fraudScore >= THRESHOLD;\n\nreturn [{\n  json: {\n    ...data,\n    fraud_score: fraudScore,\n    fraud_signals: fraudSignals,\n    requires_ai_review: requiresAiReview,\n    auto_reject: autoReject,\n    fraud_decision: autoReject ? 'REJECT' : requiresAiReview ? 'AI_REVIEW' : 'PASS'\n  }\n}];"
+      },
+      "id": "velocity-fraud-check",
+      "name": "Velocity + Rules Fraud Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1420, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  p.id as partner_id,\n  p.email,\n  p.status,\n  p.payout_currency,\n  p.country,\n  COUNT(c.id) as total_conversions_24h,\n  AVG(c.sale_amount) as avg_sale_24h\nFROM partners p\nLEFT JOIN conversions c ON c.partner_id = p.id\n  AND c.created_at > NOW() - INTERVAL '24 hours'\nWHERE p.network_partner_id = '{{ $json.partner_id }}'\nGROUP BY p.id, p.email, p.status, p.payout_currency, p.country\nLIMIT 1;"
+      },
+      "id": "lookup-partner-stats",
+      "name": "Lookup Partner + 24h Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1640, 200],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $node['Velocity + Rules Fraud Check'].json.fraud_decision }}", "operation": "equal", "value2": "AI_REVIEW" }]
+        }
+      },
+      "id": "if-ai-review",
+      "name": "IF: Needs AI Review",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1860, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "model", "value": "claude-haiku-4-5" },
+            { "name": "messages", "value": "=[{ \"role\": \"user\", \"content\": \"You are a fraud detection specialist for an affiliate marketing platform. Analyze this conversion postback and decide if it is FRAUD, SUSPICIOUS, or CLEAN.\\n\\nConversion data:\\n- Network: {{ $node['Velocity + Rules Fraud Check'].json.network }}\\n- Partner ID: {{ $node['Velocity + Rules Fraud Check'].json.partner_id }}\\n- Sale Amount: {{ $node['Velocity + Rules Fraud Check'].json.sale_amount }} {{ $node['Velocity + Rules Fraud Check'].json.currency }}\\n- IP: {{ $node['Velocity + Rules Fraud Check'].json.ip_address }}\\n- Fraud signals detected: {{ $node['Velocity + Rules Fraud Check'].json.fraud_signals.join(', ') }}\\n- Fraud score so far: {{ $node['Velocity + Rules Fraud Check'].json.fraud_score }}/100\\n- Partner conversions in 24h: {{ $json.total_conversions_24h }}\\n- Partner avg sale amount: {{ $json.avg_sale_24h }}\\n- Partner status: {{ $json.status }}\\n\\nRespond ONLY with JSON: { \\\"decision\\\": \\\"FRAUD|SUSPICIOUS|CLEAN\\\", \\\"confidence\\\": 0-100, \\\"reason\\\": \\\"brief reason\\\" }\" }]" },
+            { "name": "max_tokens", "value": 200 }
+          ]
+        }
+      },
+      "id": "claude-haiku-fraud",
+      "name": "Claude Haiku 4.5: Fraud Edge Case Review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2080, 100],
+      "notes": "Uses claude-haiku-4-5 (2026). Never use 2024 models. Cost: ~$0.001 per call."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude's fraud decision\nconst aiResponse = $node['Claude Haiku 4.5: Fraud Edge Case Review']?.json;\nlet aiDecision = { decision: 'SUSPICIOUS', confidence: 50, reason: 'AI unavailable' };\n\ntry {\n  const content = aiResponse?.content?.[0]?.text || '{}';\n  aiDecision = JSON.parse(content);\n} catch (e) {\n  aiDecision.reason = 'Failed to parse AI response';\n}\n\nconst velocityData = $node['Velocity + Rules Fraud Check'].json;\n\nreturn [{\n  json: {\n    ...velocityData,\n    ai_decision: aiDecision.decision,\n    ai_confidence: aiDecision.confidence,\n    ai_reason: aiDecision.reason,\n    final_decision: aiDecision.decision === 'FRAUD' ? 'REJECT' :\n                    aiDecision.decision === 'SUSPICIOUS' ? 'HOLD' : 'APPROVE'\n  }\n}];"
+      },
+      "id": "parse-ai-decision",
+      "name": "Parse AI Fraud Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2300, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Final decision routing (non-AI path)\nconst data = $input.first().json;\nreturn [{\n  json: {\n    ...data,\n    ai_decision: null,\n    ai_confidence: null,\n    ai_reason: null,\n    final_decision: data.fraud_decision === 'REJECT' ? 'REJECT' : 'APPROVE'\n  }\n}];"
+      },
+      "id": "direct-decision",
+      "name": "Direct Decision (No AI)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2080, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $json.final_decision }}", "operation": "equal", "value2": "APPROVE" }]
+        }
+      },
+      "id": "if-approved",
+      "name": "IF: Approved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2520, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH inserted_conversion AS (\n  INSERT INTO conversions (partner_id, network, conversion_id, order_id, sale_amount, currency, event_type, ip_address, status, created_at)\n  SELECT\n    p.id,\n    '{{ $json.network }}',\n    '{{ $json.conversion_id }}',\n    '{{ $json.order_id }}',\n    {{ $json.sale_amount }},\n    '{{ $json.currency }}',\n    '{{ $json.event_type }}',\n    '{{ $json.ip_address }}',\n    'approved',\n    NOW()\n  FROM partners p WHERE p.network_partner_id = '{{ $json.partner_id }}'\n  ON CONFLICT (conversion_id) DO NOTHING\n  RETURNING id, partner_id, sale_amount, currency\n)\nINSERT INTO commissions (partner_id, conversion_id, amount, currency, status, created_at)\nSELECT\n  ic.partner_id,\n  ic.id,\n  ROUND(ic.sale_amount * 0.10, 2),  -- 10% base rate; override by commission-calculator\n  ic.currency,\n  'pending',\n  NOW()\nFROM inserted_conversion ic\nRETURNING id, partner_id, amount, currency;"
+      },
+      "id": "insert-approved-conversion",
+      "name": "Insert Conversion + Commission (Approved)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2740, 100],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO conversions (partner_id, network, conversion_id, order_id, sale_amount, currency, event_type, ip_address, status, fraud_reason, fraud_score, created_at)\nSELECT\n  p.id,\n  '{{ $json.network }}',\n  '{{ $json.conversion_id }}',\n  '{{ $json.order_id }}',\n  {{ $json.sale_amount }},\n  '{{ $json.currency }}',\n  '{{ $json.event_type }}',\n  '{{ $json.ip_address }}',\n  CASE WHEN '{{ $json.final_decision }}' = 'REJECT' THEN 'rejected' ELSE 'hold' END,\n  '{{ $json.ai_reason || $json.fraud_signals.join(\", \") }}',\n  {{ $json.fraud_score }},\n  NOW()\nFROM partners p WHERE p.network_partner_id = '{{ $json.partner_id }}'\nON CONFLICT (conversion_id) DO NOTHING;"
+      },
+      "id": "insert-rejected-hold",
+      "name": "Insert Conversion (Rejected/Hold)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2740, 320],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "={{ $node['Parse & Identify Network'].json.idempotency_key }}",
+        "value": "processed",
+        "expire": true,
+        "ttl": 604800
+      },
+      "id": "redis-set-dedup",
+      "name": "Redis: Set Idempotency Key (7 days TTL)",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [2960, 200],
+      "credentials": { "redis": { "id": "redis-main", "name": "Redis Main" } }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 200,
+        "responseBody": "={ \"status\": \"{{ $node['IF: Approved'].json.final_decision === 'APPROVE' ? 'approved' : $node['IF: Approved'].json.final_decision.toLowerCase() }}\" }"
+      },
+      "id": "respond-final",
+      "name": "Respond: Final Status",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [3180, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (entity_type, entity_id, action, actor, details, created_at)\nVALUES ('conversion', '{{ $json.conversion_id }}', '{{ $json.final_decision }}', 'n8n-wf2', '{{ JSON.stringify({network: $json.network, fraud_score: $json.fraud_score, ai_decision: $json.ai_decision}) }}', NOW());"
+      },
+      "id": "audit-log",
+      "name": "Write Audit Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [3180, 400],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    }
+  ],
+  "connections": {
+    "Webhook: CPA Network Postback": { "main": [[{ "node": "Parse & Identify Network", "type": "main", "index": 0 }]] },
+    "Parse & Identify Network": { "main": [[{ "node": "Redis: Check Dedup Key", "type": "main", "index": 0 }]] },
+    "Redis: Check Dedup Key": { "main": [[{ "node": "IF: Not Already Processed", "type": "main", "index": 0 }]] },
+    "IF: Not Already Processed": {
+      "main": [
+        [{ "node": "HMAC + IP Verification", "type": "main", "index": 0 }],
+        [{ "node": "Respond: Duplicate (200 OK)", "type": "main", "index": 0 }]
+      ]
+    },
+    "HMAC + IP Verification": { "main": [[{ "node": "IF: Verification Passed", "type": "main", "index": 0 }]] },
+    "IF: Verification Passed": {
+      "main": [
+        [{ "node": "Velocity + Rules Fraud Check", "type": "main", "index": 0 }],
+        [{ "node": "Log Bad Postback → fraud_flags", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Bad Postback → fraud_flags": { "main": [[{ "node": "Respond: Rejected", "type": "main", "index": 0 }]] },
+    "Velocity + Rules Fraud Check": { "main": [[{ "node": "Lookup Partner + 24h Stats", "type": "main", "index": 0 }]] },
+    "Lookup Partner + 24h Stats": { "main": [[{ "node": "IF: Needs AI Review", "type": "main", "index": 0 }]] },
+    "IF: Needs AI Review": {
+      "main": [
+        [{ "node": "Claude Haiku 4.5: Fraud Edge Case Review", "type": "main", "index": 0 }],
+        [{ "node": "Direct Decision (No AI)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Claude Haiku 4.5: Fraud Edge Case Review": { "main": [[{ "node": "Parse AI Fraud Decision", "type": "main", "index": 0 }]] },
+    "Parse AI Fraud Decision": { "main": [[{ "node": "IF: Approved", "type": "main", "index": 0 }]] },
+    "Direct Decision (No AI)": { "main": [[{ "node": "IF: Approved", "type": "main", "index": 0 }]] },
+    "IF: Approved": {
+      "main": [
+        [{ "node": "Insert Conversion + Commission (Approved)", "type": "main", "index": 0 }],
+        [{ "node": "Insert Conversion (Rejected/Hold)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Insert Conversion + Commission (Approved)": { "main": [[{ "node": "Redis: Set Idempotency Key (7 days TTL)", "type": "main", "index": 0 }]] },
+    "Insert Conversion (Rejected/Hold)": { "main": [[{ "node": "Redis: Set Idempotency Key (7 days TTL)", "type": "main", "index": 0 }]] },
+    "Redis: Set Idempotency Key (7 days TTL)": {
+      "main": [[
+        { "node": "Respond: Final Status", "type": "main", "index": 0 },
+        { "node": "Write Audit Log", "type": "main", "index": 0 }
+      ]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": ["affiliate", "postback", "fraud", "hmac", "impact", "admitad"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

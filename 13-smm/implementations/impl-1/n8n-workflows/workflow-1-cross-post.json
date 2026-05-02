@@ -1,0 +1,383 @@
+{
+  "name": "SMM — 1. Cross-Post: Single Post → All Platforms (Geo-Aware)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "smm-cross-post",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook: New Post Brief",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 400],
+      "notes": "Receives post brief: {title, body, image_url, market, platforms[], product_id?}"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "check-brief",
+              "leftValue": "={{ $json.body.body }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "validate-brief",
+      "name": "Validate Brief",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [460, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({error: 'Missing required field: body'}) }}"
+      },
+      "id": "error-response",
+      "name": "Error: Missing Body",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [460, 560]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO posts (title, body, image_url, market, platforms, product_id, status, created_at)\nVALUES ($1, $2, $3, $4, $5::text[], $6, 'pending', NOW())\nRETURNING *",
+        "additionalFields": {
+          "queryParams": "={{ [$json.body.title, $json.body.body, $json.body.image_url, $json.body.market || 'dual', JSON.parse($json.body.platforms || '[]'), $json.body.product_id || null] }}"
+        }
+      },
+      "id": "save-post-db",
+      "name": "Save Post to DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 400],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-6-20251101",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are an expert social media copywriter for a D2C brand with audiences in Russia and globally.\nGenerate platform-specific captions and hashtag sets.\nRules:\n- Instagram/TikTok/LinkedIn/Pinterest: English or bilingual, no Meta RF ban disclaimers in copy\n- VK/Telegram: Russian primary; warm, community tone; include relevant emoji\n- Each caption must match the platform's native tone and character limits\n- Never use Instagram or Facebook mentions/links in VK or Telegram posts\n- Return ONLY valid JSON, no markdown fences\nOutput schema: { \"instagram\": {\"caption\": string, \"hashtags\": string[]}, \"tiktok\": {\"caption\": string, \"hashtags\": string[]}, \"vk\": {\"caption\": string, \"hashtags\": string[]}, \"telegram\": {\"caption\": string, \"hashtags\": string[]}, \"linkedin\": {\"caption\": string, \"hashtags\": string[]}, \"pinterest\": {\"caption\": string, \"hashtags\": string[]} }"
+            },
+            {
+              "role": "user",
+              "content": "Post brief:\nTitle: {{ $('Save Post to DB').first().json.title }}\nBody: {{ $('Save Post to DB').first().json.body }}\nMarket: {{ $('Save Post to DB').first().json.market }}\nBrand: {{ $env.BRAND_NAME }}\nWebsite: {{ $env.BRAND_WEBSITE }}\n\nGenerate platform-native captions for all 6 platforms."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "claude-caption-gen",
+      "name": "Claude Sonnet 4.6: Generate Captions",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [900, 400],
+      "credentials": {
+        "anthropicApi": { "id": "anthropic-creds", "name": "Anthropic API" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.content[0].text;\nlet captions;\ntry {\n  captions = JSON.parse(raw);\n} catch(e) {\n  // attempt to strip markdown fences if present\n  const stripped = raw.replace(/```json\\n?|```/g, '').trim();\n  captions = JSON.parse(stripped);\n}\nconst post = $('Save Post to DB').first().json;\nconst market = post.market;\nconst platforms = post.platforms && post.platforms.length > 0 ? post.platforms : ['vk', 'telegram', 'instagram', 'tiktok', 'linkedin', 'pinterest'];\n\n// RF compliance gate: never publish Meta content in RU market mode\nconst marketMode = $env.MARKET_MODE || 'dual';\nconst blockMeta = marketMode === 'ru';\n\nconst tasks = [];\nfor (const platform of platforms) {\n  if ((platform === 'instagram' || platform === 'facebook') && blockMeta) {\n    // Skip Meta platforms for RF market\n    continue;\n  }\n  if ((platform === 'tiktok_shop') && $env.TIKTOK_SHOP_ENABLED === 'false') {\n    continue;\n  }\n  const platformData = captions[platform];\n  if (!platformData) continue;\n  const hashtagStr = (platformData.hashtags || []).join(' ');\n  tasks.push({\n    post_id: post.id,\n    platform,\n    caption: platformData.caption + '\\n\\n' + hashtagStr,\n    image_url: post.image_url,\n    market: post.market,\n    status: 'ready'\n  });\n}\nreturn tasks.map(t => ({ json: t }));"
+      },
+      "id": "build-platform-tasks",
+      "name": "Build Platform Tasks (RF Gate)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "split-by-platform",
+      "name": "Split by Platform",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [1340, 400]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "instagram", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "instagram" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "tiktok", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "tiktok" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "vk", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "vk" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "telegram", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "telegram" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "linkedin", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "linkedin" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "pinterest", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "pinterest" }
+          ]
+        },
+        "options": { "fallbackOutput": "none" }
+      },
+      "id": "route-by-platform",
+      "name": "Route by Platform",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1560, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://app.ayrshare.com/api/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer {{ $env.AYRSHARE_API_KEY }}" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "post", "value": "={{ $json.caption }}" },
+            { "name": "platforms", "value": "[\"instagram\"]" },
+            { "name": "mediaUrls", "value": "={{ [$json.image_url] }}" },
+            { "name": "instagramOptions", "value": "={\"type\":\"feed\"}" }
+          ]
+        }
+      },
+      "id": "post-instagram",
+      "name": "Post to Instagram (Ayrshare)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 200],
+      "notes": "Non-RF only — MARKET_MODE gate applied upstream"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://app.ayrshare.com/api/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer {{ $env.AYRSHARE_API_KEY }}" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "post", "value": "={{ $json.caption }}" },
+            { "name": "platforms", "value": "[\"tiktok\"]" },
+            { "name": "mediaUrls", "value": "={{ [$json.image_url] }}" }
+          ]
+        }
+      },
+      "id": "post-tiktok",
+      "name": "Post to TikTok (Ayrshare)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.vk.com/method/wall.post",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/x-www-form-urlencoded" }]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "owner_id", "value": "=-{{ $env.VK_GROUP_ID }}" },
+            { "name": "message", "value": "={{ $json.caption }}" },
+            { "name": "attachments", "value": "={{ $json.image_url ? 'photo' + $env.VK_GROUP_ID + '_media' : '' }}" },
+            { "name": "from_group", "value": "=1" },
+            { "name": "access_token", "value": "={{ $env.VK_ACCESS_TOKEN }}" },
+            { "name": "v", "value": "5.199" }
+          ]
+        }
+      },
+      "id": "post-vk",
+      "name": "Post to VK",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendPhoto",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "chat_id", "value": "={{ $env.TELEGRAM_CHANNEL_ID }}" },
+            { "name": "photo", "value": "={{ $json.image_url }}" },
+            { "name": "caption", "value": "={{ $json.caption.substring(0, 1024) }}" },
+            { "name": "parse_mode", "value": "HTML" }
+          ]
+        }
+      },
+      "id": "post-telegram",
+      "name": "Post to Telegram Channel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://app.ayrshare.com/api/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer {{ $env.AYRSHARE_API_KEY }}" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "post", "value": "={{ $json.caption }}" },
+            { "name": "platforms", "value": "[\"linkedin\"]" },
+            { "name": "mediaUrls", "value": "={{ [$json.image_url] }}" }
+          ]
+        }
+      },
+      "id": "post-linkedin",
+      "name": "Post to LinkedIn (Ayrshare)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 600]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://app.ayrshare.com/api/post",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer {{ $env.AYRSHARE_API_KEY }}" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "post", "value": "={{ $json.caption }}" },
+            { "name": "platforms", "value": "[\"pinterest\"]" },
+            { "name": "mediaUrls", "value": "={{ [$json.image_url] }}" },
+            { "name": "pinterestOptions", "value": "={\"boardId\":\"{{ $env.PINTEREST_BOARD_ID }}\"}" }
+          ]
+        }
+      },
+      "id": "post-pinterest",
+      "name": "Post to Pinterest (Ayrshare)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 700]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge results from all platform branches\nconst results = $input.all();\nconst successCount = results.filter(r => r.json.id || r.json.ok || (r.json.response && r.json.response.post_id)).length;\nreturn [{ json: { total: results.length, success: successCount, results } }];"
+      },
+      "id": "merge-results",
+      "name": "Merge Publish Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2020, 450]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status = 'published', published_at = NOW(), publish_results = $2::jsonb WHERE id = $1",
+        "additionalFields": {
+          "queryParams": "={{ [$('Save Post to DB').first().json.id, JSON.stringify($json.results)] }}"
+        }
+      },
+      "id": "update-post-status",
+      "name": "Update Post Status: Published",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2240, 450],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (entity_type, entity_id, action, actor, metadata, created_at)\nVALUES ('post', $1, 'published', 'n8n-workflow-1', $2::jsonb, NOW())",
+        "additionalFields": {
+          "queryParams": "={{ [$('Save Post to DB').first().json.id, JSON.stringify({platforms: $('Build Platform Tasks (RF Gate)').all().map(t => t.json.platform), market: $('Save Post to DB').first().json.market})] }}"
+        }
+      },
+      "id": "audit-log",
+      "name": "Write Audit Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2460, 450],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: true, post_id: $('Save Post to DB').first().json.id, published_to: $('Build Platform Tasks (RF Gate)').all().map(t => t.json.platform)}) }}"
+      },
+      "id": "success-response",
+      "name": "Success Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2680, 450]
+    }
+  ],
+  "connections": {
+    "Webhook: New Post Brief": { "main": [[{ "node": "Validate Brief", "type": "main", "index": 0 }]] },
+    "Validate Brief": {
+      "main": [
+        [{ "node": "Save Post to DB", "type": "main", "index": 0 }],
+        [{ "node": "Error: Missing Body", "type": "main", "index": 0 }]
+      ]
+    },
+    "Save Post to DB": { "main": [[{ "node": "Claude Sonnet 4.6: Generate Captions", "type": "main", "index": 0 }]] },
+    "Claude Sonnet 4.6: Generate Captions": { "main": [[{ "node": "Build Platform Tasks (RF Gate)", "type": "main", "index": 0 }]] },
+    "Build Platform Tasks (RF Gate)": { "main": [[{ "node": "Split by Platform", "type": "main", "index": 0 }]] },
+    "Split by Platform": { "main": [[{ "node": "Route by Platform", "type": "main", "index": 0 }]] },
+    "Route by Platform": {
+      "instagram": [{ "node": "Post to Instagram (Ayrshare)", "type": "main", "index": 0 }],
+      "tiktok": [{ "node": "Post to TikTok (Ayrshare)", "type": "main", "index": 0 }],
+      "vk": [{ "node": "Post to VK", "type": "main", "index": 0 }],
+      "telegram": [{ "node": "Post to Telegram Channel", "type": "main", "index": 0 }],
+      "linkedin": [{ "node": "Post to LinkedIn (Ayrshare)", "type": "main", "index": 0 }],
+      "pinterest": [{ "node": "Post to Pinterest (Ayrshare)", "type": "main", "index": 0 }]
+    },
+    "Post to Instagram (Ayrshare)": { "main": [[{ "node": "Merge Publish Results", "type": "main", "index": 0 }]] },
+    "Post to TikTok (Ayrshare)": { "main": [[{ "node": "Merge Publish Results", "type": "main", "index": 0 }]] },
+    "Post to VK": { "main": [[{ "node": "Merge Publish Results", "type": "main", "index": 0 }]] },
+    "Post to Telegram Channel": { "main": [[{ "node": "Merge Publish Results", "type": "main", "index": 0 }]] },
+    "Post to LinkedIn (Ayrshare)": { "main": [[{ "node": "Merge Publish Results", "type": "main", "index": 0 }]] },
+    "Post to Pinterest (Ayrshare)": { "main": [[{ "node": "Merge Publish Results", "type": "main", "index": 0 }]] },
+    "Merge Publish Results": { "main": [[{ "node": "Update Post Status: Published", "type": "main", "index": 0 }]] },
+    "Update Post Status: Published": { "main": [[{ "node": "Write Audit Log", "type": "main", "index": 0 }]] },
+    "Write Audit Log": { "main": [[{ "node": "Success Response", "type": "main", "index": 0 }]] }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["smm", "cross-post", "ayrshare", "rf-compliant"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

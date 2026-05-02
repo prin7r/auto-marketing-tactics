@@ -1,0 +1,168 @@
+version: "3.9"
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://abm:abm_secret@postgres:5432/abm_personalization
+      REDIS_URL: redis://redis:6379
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - abm-net
+
+  worker-experiment-stats:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["node", "dist/workers/experiment-stats.worker.js"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://abm:abm_secret@postgres:5432/abm_personalization
+      REDIS_URL: redis://redis:6379
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - abm-net
+
+  worker-identity-resolver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["node", "dist/workers/identity-resolver.worker.js"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://abm:abm_secret@postgres:5432/abm_personalization
+      REDIS_URL: redis://redis:6379
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - abm-net
+
+  worker-audience-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["node", "dist/workers/audience-sync.worker.js"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://abm:abm_secret@postgres:5432/abm_personalization
+      REDIS_URL: redis://redis:6379
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - abm-net
+
+  worker-cohort-analyzer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["node", "dist/workers/cohort-analyzer.worker.js"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://abm:abm_secret@postgres:5432/abm_personalization
+      REDIS_URL: redis://redis:6379
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - abm-net
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: abm
+      POSTGRES_PASSWORD: abm_secret
+      POSTGRES_DB: abm_personalization
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ./migrations/002_views.sql:/docker-entrypoint-initdb.d/002_views.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U abm -d abm_personalization"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - abm-net
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - abm-net
+    restart: unless-stopped
+
+  growthbook:
+    image: growthbook/growthbook:latest
+    ports:
+      - "3100:3100"
+      - "3101:3101"
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/growthbook
+      APP_ORIGIN: http://localhost:3100
+      JWT_SECRET: change-me-in-production
+    depends_on:
+      - mongo
+    networks:
+      - abm-net
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:7
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - abm-net
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  mongo_data:
+
+networks:
+  abm-net:
+    driver: bridge

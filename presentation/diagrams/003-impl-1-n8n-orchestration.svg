@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.5"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0891b2"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d97706"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- Top bar -->
+  <!-- Workflow 1: Dual Tracker -->
+  <rect x="30" y="80" width="340" height="160" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <rect x="30" y="80" width="340" height="28" rx="10" fill="#d97706"/>
+  <rect x="30" y="100" width="340" height="8" fill="#d97706"/>
+  <text x="48" y="98" fill="#ffffff" font-size="10" font-weight="700">WORKFLOW 1 — Dual Tracker</text>
+
+  <!-- Webhook node -->
+  <rect x="48" y="120" width="90" height="44" rx="6" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="93" y="137" fill="#0891b2" font-size="9.5" text-anchor="middle" font-weight="700">Webhook</text>
+  <text x="93" y="149" fill="#64748b" font-size="8.5" text-anchor="middle">/webhook/dual-track</text>
+
+  <line x1="138" y1="142" x2="158" y2="142" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- Redis dedup -->
+  <rect x="162" y="120" width="80" height="44" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="202" y="137" fill="#ea580c" font-size="9.5" text-anchor="middle" font-weight="700">Redis</text>
+  <text x="202" y="149" fill="#64748b" font-size="8.5" text-anchor="middle">dedup event_id</text>
+
+  <line x1="242" y1="142" x2="262" y2="142" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- Parallel fan-out -->
+  <rect x="266" y="120" width="90" height="44" rx="6" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+  <text x="311" y="137" fill="#059669" font-size="9.5" text-anchor="middle" font-weight="700">GA4 MP</text>
+  <text x="311" y="149" fill="#64748b" font-size="8.5" text-anchor="middle">Measurement Protocol</text>
+
+  <!-- GA4 & YM in parallel branches -->
+  <line x1="321" y1="164" x2="321" y2="180" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <rect x="266" y="180" width="90" height="40" rx="6" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="311" y="197" fill="#7c3aed" font-size="9.5" text-anchor="middle" font-weight="700">YM Hits API</text>
+  <text x="311" y="209" fill="#64748b" font-size="8.5" text-anchor="middle">mc.yandex.ru</text>
+
+  <text x="48" y="240" fill="#64748b" font-size="9.5">cron: on-demand (webhook) · src: n8n-workflows/workflow-1-dual-tracker.json</text>
+
+  <!-- Workflow 2: Warehouse Sync -->
+  <rect x="30" y="256" width="340" height="140" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <rect x="30" y="256" width="340" height="28" rx="10" fill="#d97706"/>
+  <rect x="30" y="276" width="340" height="8" fill="#d97706"/>
+  <text x="48" y="274" fill="#ffffff" font-size="10" font-weight="700">WORKFLOW 2 — Warehouse Sync</text>
+
+  <!-- Clock node -->
+  <rect x="48" y="296" width="80" height="36" rx="6" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="88" y="312" fill="#0891b2" font-size="9.5" text-anchor="middle" font-weight="700">Schedule</text>
+  <text x="88" y="324" fill="#64748b" font-size="8.5" text-anchor="middle">cron 03:00 MSK</text>
+
+  <line x1="128" y1="314" x2="148" y2="314" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- GA4 Data API -->
+  <rect x="152" y="296" width="80" height="36" rx="6" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="192" y="312" fill="#0891b2" font-size="9.5" text-anchor="middle" font-weight="700">GA4 Data API</text>
+  <text x="192" y="324" fill="#64748b" font-size="8.5" text-anchor="middle">→ ga4_daily_rollup</text>
+
+  <line x1="232" y1="314" x2="252" y2="314" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- ClickHouse -->
+  <rect x="256" y="296" width="96" height="36" rx="6" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="304" y="312" fill="#7c3aed" font-size="9.5" text-anchor="middle" font-weight="700">ClickHouse</text>
+  <text x="304" y="324" fill="#64748b" font-size="8.5" text-anchor="middle">events / sessions</text>
+
+  <text x="48" y="406" fill="#64748b" font-size="9.5">cron daily 03:00 MSK · src: workflow-2-warehouse-sync.json + sql/001-schema.sql</text>
+
+  <!-- Workflow 3: Alerting -->
+  <rect x="30" y="422" width="340" height="118" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <rect x="30" y="422" width="340" height="28" rx="10" fill="#d97706"/>
+  <rect x="30" y="442" width="340" height="8" fill="#d97706"/>
+  <text x="48" y="440" fill="#ffffff" font-size="10" font-weight="700">WORKFLOW 3 — Anomaly Alerting</text>
+
+  <!-- Clock node -->
+  <rect x="48" y="462" width="80" height="36" rx="6" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="88" y="478" fill="#0891b2" font-size="9.5" text-anchor="middle" font-weight="700">Schedule</text>
+  <text x="88" y="490" fill="#64748b" font-size="8.5" text-anchor="middle">cron 30 min</text>
+
+  <line x1="128" y1="480" x2="148" y2="480" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- EWMA anomaly detector -->
+  <rect x="152" y="462" width="100" height="36" rx="6" fill="#ffffff" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="202" y="478" fill="#e11d48" font-size="9.5" text-anchor="middle" font-weight="700">EWMA baseline</text>
+  <text x="202" y="490" fill="#64748b" font-size="8.5" text-anchor="middle">14-day rolling</text>
+
+  <line x1="252" y1="480" x2="272" y2="480" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- Slack + Telegram -->
+  <rect x="276" y="462" width="76" height="36" rx="6" fill="#ffffff" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="314" y="478" fill="#ea580c" font-size="9.5" text-anchor="middle" font-weight="700">Slack</text>
+  <text x="314" y="490" fill="#64748b" font-size="8.5" text-anchor="middle">#analytics-alerts</text>
+
+  <text x="48" y="552" fill="#64748b" font-size="9.5">src: workflow-3-alerting.json · ai-scripts/anomaly-detector.ts</text>
+
+  <!-- AI Scripts section -->
+  <rect x="390" y="80" width="320" height="210" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="408" y="104" fill="#0f172a" font-size="11" font-weight="700">ai-scripts/ (TypeScript)</text>
+
+  <rect x="408" y="116" width="284" height="54" rx="6" fill="#ffffff" stroke="#e11d48" stroke-width="1"/>
+  <text x="420" y="136" fill="#e11d48" font-size="10" font-weight="700">anomaly-detector.ts</text>
+  <text x="420" y="152" fill="#475569" font-size="9.5">EWMA baseline + 14-day rolling window</text>
+  <text x="420" y="164" fill="#475569" font-size="9.5">severity scoring → Slack + Telegram</text>
+
+  <rect x="408" y="178" width="284" height="40" rx="6" fill="#ffffff" stroke="#0891b2" stroke-width="1"/>
+  <text x="420" y="196" fill="#0891b2" font-size="10" font-weight="700">event-schema.ts</text>
+  <text x="420" y="210" fill="#475569" font-size="9.5">DualTrackEvent type taxonomy (shared)</text>
+
+  <rect x="408" y="226" width="284" height="54" rx="6" fill="#ffffff" stroke="#7c3aed" stroke-width="1"/>
+  <text x="420" y="246" fill="#7c3aed" font-size="10" font-weight="700">call-tracking-enrichment.ts</text>
+  <text x="420" y="262" fill="#475569" font-size="9.5">Calltouch → Claude Haiku 4.5 sentiment</text>
+  <text x="420" y="274" fill="#475569" font-size="9.5">→ amoCRM note + lead stage update</text>
+
+  <!-- SQL section -->
+  <rect x="390" y="306" width="320" height="120" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="408" y="330" fill="#0f172a" font-size="11" font-weight="700">sql/ (ClickHouse + PostgreSQL)</text>
+
+  <rect x="408" y="342" width="284" height="36" rx="6" fill="#ffffff" stroke="#7c3aed" stroke-width="1"/>
+  <text x="420" y="362" fill="#7c3aed" font-size="10" font-weight="700">001-schema.sql</text>
+  <text x="420" y="374" fill="#475569" font-size="9.5">CH: events/sessions · PG: jobs/audit</text>
+
+  <rect x="408" y="386" width="284" height="30" rx="6" fill="#ffffff" stroke="#7c3aed" stroke-width="1"/>
+  <text x="420" y="404" fill="#7c3aed" font-size="10" font-weight="700">002-views.sql</text>
+  <text x="420" y="414" fill="#475569" font-size="9.5">ClickHouse materialized views for Grafana</text>
+
+  <!-- Scripts section -->
+  <rect x="390" y="442" width="320" height="100" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="408" y="466" fill="#0f172a" font-size="11" font-weight="700">scripts/ (shell)</text>
+
+  <rect x="408" y="478" width="88" height="28" rx="5" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="452" y="496" fill="#059669" font-size="9.5" text-anchor="middle" font-weight="700">setup.sh</text>
+
+  <rect x="506" y="478" width="88" height="28" rx="5" fill="#ffffff" stroke="#0891b2" stroke-width="1"/>
+  <text x="550" y="496" fill="#0891b2" font-size="9.5" text-anchor="middle" font-weight="700">health-check.sh</text>
+
+  <rect x="604" y="478" width="88" height="28" rx="5" fill="#ffffff" stroke="#e11d48" stroke-width="1"/>
+  <text x="648" y="496" fill="#e11d48" font-size="9.5" text-anchor="middle" font-weight="700">gdpr-152fz-export.sh</text>
+
+  <text x="408" y="520" fill="#64748b" font-size="9.5">ФЗ-152 user data export · user_id arg → JSON dump from CH + PG</text>
+
+  <!-- Per-category callout -->
+  <rect x="730" y="80" width="340" height="420" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1" stroke-dasharray="5 3"/>
+  <text x="748" y="104" fill="#d97706" font-size="11" font-weight="700">Per-category: same structure</text>
+  <text x="748" y="120" fill="#64748b" font-size="9.5">All 16 categories follow impl-1 layout</text>
+
+  <!-- Category listing -->
+  <text x="748" y="148" fill="#0f172a" font-size="10" font-weight="600">01 Analytics Tracking</text>
+  <text x="748" y="164" fill="#64748b" font-size="9.5">03 PPC/Contextual        05 Social Targeting</text>
+  <text x="748" y="180" fill="#64748b" font-size="9.5">06 Retargeting/Perf.     08 Content Marketing</text>
+  <text x="748" y="196" fill="#64748b" font-size="9.5">09 Email/SMS/Messengers  10 PR/Media</text>
+  <text x="748" y="212" fill="#64748b" font-size="9.5">11 CRM/Orchestration/BI  12 Thought Leadership</text>
+  <text x="748" y="228" fill="#64748b" font-size="9.5">13 SMM                  14 Affiliate/Referral</text>
+  <text x="748" y="244" fill="#64748b" font-size="9.5">15 Reputation/Reviews   16 ABM/EBM/Personalization</text>
+  <text x="748" y="260" fill="#64748b" font-size="9.5">02 SEO                  04 Programmatic/RTB</text>
+  <text x="748" y="276" fill="#64748b" font-size="9.5">07 Intent/ABM Data</text>
+
+  <line x1="748" y1="286" x2="1060" y2="286" stroke="#fde68a" stroke-width="1"/>
+
+  <text x="748" y="308" fill="#d97706" font-size="10" font-weight="700">impl-1/README.md</text>
+  <text x="748" y="326" fill="#64748b" font-size="9.5">Dual-Stack RU+Global · ~$280–520/mo</text>
+  <text x="748" y="342" fill="#64748b" font-size="9.5">Hetzner CX32 €19/mo or Selectel RU</text>
+  <text x="748" y="358" fill="#64748b" font-size="9.5">ClickHouse + Redis + PG + Grafana</text>
+
+  <line x1="748" y1="368" x2="1060" y2="368" stroke="#fde68a" stroke-width="1"/>
+
+  <text x="748" y="390" fill="#d97706" font-size="10" font-weight="700">3 JSON workflows + AI scripts</text>
+  <text x="748" y="408" fill="#d97706" font-size="10" font-weight="700">SQL migrations + shell scripts</text>
+
+  <text x="748" y="430" fill="#64748b" font-size="9.5">docker-compose.yml: n8n + CH + Redis + PG</text>
+  <text x="748" y="446" fill="#64748b" font-size="9.5">AI: Claude Haiku 4.5 (Sonnet 4.6 cats 08,10,12,13,15)</text>
+
+  <line x1="748" y1="456" x2="1060" y2="456" stroke="#fde68a" stroke-width="1"/>
+
+  <text x="748" y="478" fill="#e11d48" font-size="10" font-weight="700">Compliance</text>
+  <text x="748" y="496" fill="#64748b" font-size="9.5">ФЗ-152: Selectel Moscow for RU PII</text>
+  <text x="748" y="512" fill="#64748b" font-size="9.5">GDPR: Consent Mode v2 + CMP (EU)</text>
+  <text x="748" y="528" fill="#64748b" font-size="9.5">gdpr-152fz-export.sh: user data export</text>
+
+  <!-- Footer -->
+  <text x="550" y="598" fill="#64748b" font-size="10.5" text-anchor="middle">16 категорий · 3 workflow JSON + ai-scripts + sql + scripts · один и тот же layout</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: 002 · next: 004 · standalone</text>
+</svg>

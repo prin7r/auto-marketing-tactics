@@ -1,0 +1,231 @@
+{
+  "name": "TL: Zoom Webinar Registration → Reminders → Attendance Segment → Nurture",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "zoom-webinar-reg",
+        "responseMode": "onReceived",
+        "options": { "rawBody": true }
+      },
+      "id": "node-zoom-hook",
+      "name": "Zoom — Registration Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [200, 300],
+      "notes": "Configure in Zoom Marketplace App: Event=webinar.registration_created, URL={WEBHOOK_URL}/webhook/zoom-webinar-reg"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate Zoom webhook signature + extract registrant data\nconst body = $input.first().json;\nconst signature = $input.first().headers?.['x-zm-signature'] || '';\nconst ts = $input.first().headers?.['x-zm-request-timestamp'] || '';\nconst secret = $env.ZOOM_CLIENT_SECRET || '';\n\nif (secret && signature) {\n  const crypto = require('crypto');\n  const msg = `v0:${ts}:${JSON.stringify(body)}`;\n  const expected = 'v0=' + crypto.createHmac('sha256', secret).update(msg).digest('hex');\n  if (expected !== signature) throw new Error('[TL_WEBINAR_DEBUG] Zoom HMAC validation failed');\n}\n\nconst event = body.event || '';\nif (event === 'endpoint.url_validation') {\n  // Zoom URL validation challenge\n  const crypto = require('crypto');\n  const token = crypto.createHmac('sha256', secret).update(body.payload.plainToken).digest('hex');\n  return [{ json: { _zoom_validation: true, plainToken: body.payload.plainToken, encryptedToken: token } }];\n}\n\nconst payload = body.payload || {};\nconst registrant = payload.object?.registrant || {};\nconst webinar = payload.object || {};\n\nif (!registrant.email) throw new Error('[TL_WEBINAR_DEBUG] No registrant email in Zoom webhook');\n\nconst isRu = (registrant.country || '').toUpperCase() === 'RU' ||\n              (registrant.language || '').toLowerCase().startsWith('ru');\n\nreturn [{ json: {\n  webinarId: webinar.id || $env.ZOOM_WEBINAR_ID,\n  webinarTopic: webinar.topic || 'Webinar',\n  webinarStartTime: webinar.start_time || '',\n  registrantId: registrant.id,\n  email: registrant.email,\n  firstName: registrant.first_name || '',\n  lastName: registrant.last_name || '',\n  fullName: `${registrant.first_name || ''} ${registrant.last_name || ''}`.trim(),\n  country: registrant.country || '',\n  language: registrant.language || 'en',\n  telegramOptIn: (registrant.custom_questions || []).some(q => q.value === 'telegram'),\n  isRu,\n  registrationId: `reg_${registrant.id || registrant.email.replace('@','_')}_${Date.now()}`\n}}];"
+      },
+      "id": "node-parse-registration",
+      "name": "Parse Zoom Registration",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [{ "leftValue": "={{ $json._zoom_validation }}", "rightValue": true, "operator": { "type": "boolean", "operation": "equal" } }]
+        }
+      },
+      "id": "node-check-validation",
+      "name": "Is URL Validation?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"plainToken\": \"{{ $json.plainToken }}\", \"encryptedToken\": \"{{ $json.encryptedToken }}\" }"
+      },
+      "id": "node-zoom-validate-resp",
+      "name": "Return Zoom Validation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [860, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO webinar_registrants (registration_id, webinar_id, email, full_name, first_name, country, language, is_ru, telegram_opt_in, registered_at)\nVALUES ('{{ $json.registrationId }}', '{{ $json.webinarId }}', '{{ $json.email }}', '{{ $json.fullName }}', '{{ $json.firstName }}', '{{ $json.country }}', '{{ $json.language }}', {{ $json.isRu }}, {{ $json.telegramOptIn }}, NOW())\nON CONFLICT (email, webinar_id) DO UPDATE SET full_name = EXCLUDED.full_name, registered_at = NOW()\nRETURNING id, email"
+      },
+      "id": "node-db-registrant",
+      "name": "Postgres — Save Registrant",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [860, 380],
+      "credentials": { "postgres": { "id": "postgres-tl", "name": "TL Postgres" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Send confirmation email + calendar invite via SendGrid (global) or Unisender (RU)\nconst item = $input.first().json;\nconst isRu = item.isRu;\n\n// Calculate webinar start time for calendar invite\nconst webinarStart = new Date(item.webinarStartTime || Date.now() + 7 * 24 * 3600 * 1000);\nconst webinarEnd = new Date(webinarStart.getTime() + 90 * 60 * 1000); // 90 min default\n\nconst icsContent = [\n  'BEGIN:VCALENDAR',\n  'VERSION:2.0',\n  'PRODID:-//TL Webinar//EN',\n  'BEGIN:VEVENT',\n  `DTSTART:${webinarStart.toISOString().replace(/[-:]/g,'').split('.')[0]}Z`,\n  `DTEND:${webinarEnd.toISOString().replace(/[-:]/g,'').split('.')[0]}Z`,\n  `SUMMARY:${item.webinarTopic}`,\n  `DESCRIPTION:Your Zoom webinar link will be sent 1 hour before the event.`,\n  `ORGANIZER:mailto:${$env.SENDGRID_FROM_EMAIL}`,\n  `ATTENDEE;RSVP=TRUE:mailto:${item.email}`,\n  'END:VEVENT',\n  'END:VCALENDAR'\n].join('\\r\\n');\n\nif (isRu && $env.UNISENDER_API_KEY) {\n  // Unisender for better RU email deliverability\n  const resp = await $http.request({\n    method: 'POST',\n    url: 'https://api.unisender.com/ru/api/sendEmail',\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({\n      api_key: $env.UNISENDER_API_KEY,\n      email: item.email,\n      sender_name: $env.SENDGRID_FROM_NAME,\n      sender_email: $env.SENDGRID_FROM_EMAIL,\n      subject: `Вы зарегистрированы: ${item.webinarTopic}`,\n      body: `<p>Привет, ${item.firstName || item.fullName}!</p><p>Вы успешно зарегистрировались на вебинар <strong>${item.webinarTopic}</strong>.</p><p>Начало: ${webinarStart.toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })} МСК</p><p>Ссылку на вход пришлём за 1 час до начала.</p>`,\n      list_id: 1\n    })\n  });\n  console.log(`[TL_WEBINAR_DEBUG] Unisender confirmation sent to ${item.email}`);\n} else if ($env.SENDGRID_API_KEY && $env.SENDGRID_TEMPLATE_WEBINAR_CONFIRM) {\n  // SendGrid dynamic template for global audiences\n  const resp = await $http.request({\n    method: 'POST',\n    url: 'https://api.sendgrid.com/v3/mail/send',\n    headers: {\n      'Authorization': `Bearer ${$env.SENDGRID_API_KEY}`,\n      'content-type': 'application/json'\n    },\n    body: JSON.stringify({\n      from: { email: $env.SENDGRID_FROM_EMAIL, name: $env.SENDGRID_FROM_NAME },\n      personalizations: [{\n        to: [{ email: item.email, name: item.fullName }],\n        dynamic_template_data: {\n          first_name: item.firstName,\n          webinar_topic: item.webinarTopic,\n          webinar_start: webinarStart.toISOString(),\n          calendar_ics: Buffer.from(icsContent).toString('base64')\n        }\n      }],\n      template_id: $env.SENDGRID_TEMPLATE_WEBINAR_CONFIRM\n    })\n  });\n  console.log(`[TL_WEBINAR_DEBUG] SendGrid confirmation sent to ${item.email}`);\n}\n\nreturn [{ json: { ...item, confirmationSent: true, webinarStart: webinarStart.toISOString(), webinarEnd: webinarEnd.toISOString() } }];"
+      },
+      "id": "node-confirmation-email",
+      "name": "Send Confirmation + Calendar Invite",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Telegram opt-in: send registration confirmation via Telegram bot\n// Only if registrant opted in (checked 'telegram' in custom question)\nconst item = $input.first().json;\n\nif (!item.telegramOptIn || !$env.TELEGRAM_BOT_TOKEN) {\n  return [{ json: { ...item, tgWelcomeSent: false } }];\n}\n\n// NOTE: This requires the registrant to have started your bot first\n// Collect Telegram user_id via a pre-registration bot command (/register email@domain.com)\n// For now, send alert to admin to manually message the registrant\nconst adminChatId = $env.TELEGRAM_ALERT_CHAT_ID;\nif (adminChatId) {\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${$env.TELEGRAM_BOT_TOKEN}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({\n      chat_id: adminChatId,\n      text: `🎯 Новая регистрация на вебинар\\n\\n👤 ${item.fullName} (${item.email})\\n🌍 ${item.country} | TG opt-in: да\\n\\nОтправь личное приветствие в Telegram если найдёшь аккаунт.`,\n      parse_mode: 'HTML'\n    })\n  });\n}\n\nreturn [{ json: { ...item, tgWelcomeSent: true } }];"
+      },
+      "id": "node-tg-optins",
+      "name": "Telegram — Registration Alert (Opt-in)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 380]
+    },
+    {
+      "parameters": {
+        "amount": 1,
+        "unit": "days"
+      },
+      "id": "node-wait-24h-before",
+      "name": "Wait Until -24h Before Webinar",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1080, 560],
+      "notes": "In production: calculate exact wait time = webinarStart - now - 24h. Use n8n expression: {{ Math.max(0, new Date($json.webinarStart).getTime() - Date.now() - 86400000) }} ms"
+    },
+    {
+      "parameters": {
+        "jsCode": "// -24h reminder email\nconst item = $input.first().json;\n\nif ($env.SENDGRID_API_KEY && $env.SENDGRID_TEMPLATE_WEBINAR_REMINDER_24H) {\n  await $http.request({\n    method: 'POST',\n    url: 'https://api.sendgrid.com/v3/mail/send',\n    headers: { 'Authorization': `Bearer ${$env.SENDGRID_API_KEY}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      from: { email: $env.SENDGRID_FROM_EMAIL, name: $env.SENDGRID_FROM_NAME },\n      personalizations: [{ to: [{ email: item.email, name: item.fullName }], dynamic_template_data: { first_name: item.firstName, webinar_topic: item.webinarTopic, hours_until: '24' } }],\n      template_id: $env.SENDGRID_TEMPLATE_WEBINAR_REMINDER_24H\n    })\n  });\n}\n\n// Telegram reminder if opted in\nif (item.telegramOptIn && item.telegramUserId && $env.TELEGRAM_BOT_TOKEN) {\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${$env.TELEGRAM_BOT_TOKEN}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ chat_id: item.telegramUserId, text: `⏰ Напоминание: завтра вебинар «${item.webinarTopic}». Ссылку пришлём за 1 час.` })\n  });\n}\n\nconsole.log(`[TL_WEBINAR_DEBUG] -24h reminder sent to ${item.email}`);\nreturn [{ json: { ...item, reminder24Sent: true } }];"
+      },
+      "id": "node-reminder-24h",
+      "name": "Send -24h Reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 560]
+    },
+    {
+      "parameters": {
+        "amount": 23,
+        "unit": "hours"
+      },
+      "id": "node-wait-1h-before",
+      "name": "Wait Until -1h Before Webinar",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1080, 720],
+      "notes": "Waits 23 hours after -24h reminder = -1h before webinar start"
+    },
+    {
+      "parameters": {
+        "jsCode": "// -1h reminder with Zoom join link\nconst item = $input.first().json;\nconst zoomAccountId = $env.ZOOM_ACCOUNT_ID;\nconst zoomClientId = $env.ZOOM_CLIENT_ID;\nconst zoomClientSecret = $env.ZOOM_CLIENT_SECRET;\n\n// Get Zoom OAuth token (Server-to-Server)\nlet joinUrl = '';\nif (zoomAccountId && zoomClientId && zoomClientSecret) {\n  try {\n    const tokenResp = await $http.request({\n      method: 'POST',\n      url: 'https://zoom.us/oauth/token',\n      headers: { 'content-type': 'application/x-www-form-urlencoded' },\n      body: `grant_type=account_credentials&account_id=${zoomAccountId}`,\n      auth: { user: zoomClientId, password: zoomClientSecret }\n    });\n    const { access_token } = JSON.parse(tokenResp.body);\n\n    // Get registrant join URL\n    const regResp = await $http.request({\n      method: 'GET',\n      url: `https://api.zoom.us/v2/webinars/${item.webinarId}/registrants?email=${encodeURIComponent(item.email)}`,\n      headers: { 'Authorization': `Bearer ${access_token}` }\n    });\n    const regData = JSON.parse(regResp.body);\n    joinUrl = regData.registrants?.[0]?.join_url || '';\n  } catch (e) {\n    console.warn(`[TL_WEBINAR_DEBUG] Could not fetch Zoom join URL: ${e.message}`);\n  }\n}\n\nif ($env.SENDGRID_API_KEY && $env.SENDGRID_TEMPLATE_WEBINAR_REMINDER_1H) {\n  await $http.request({\n    method: 'POST',\n    url: 'https://api.sendgrid.com/v3/mail/send',\n    headers: { 'Authorization': `Bearer ${$env.SENDGRID_API_KEY}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      from: { email: $env.SENDGRID_FROM_EMAIL, name: $env.SENDGRID_FROM_NAME },\n      personalizations: [{ to: [{ email: item.email, name: item.fullName }], dynamic_template_data: { first_name: item.firstName, webinar_topic: item.webinarTopic, join_url: joinUrl, minutes_until: '60' } }],\n      template_id: $env.SENDGRID_TEMPLATE_WEBINAR_REMINDER_1H\n    })\n  });\n}\n\nif (item.telegramOptIn && item.telegramUserId && $env.TELEGRAM_BOT_TOKEN) {\n  const tgText = joinUrl\n    ? `🔴 Через час начинается «${item.webinarTopic}»!\\n\\n🔗 Ссылка: ${joinUrl}`\n    : `🔴 Через час начинается «${item.webinarTopic}»! Ссылка придёт на почту.`;\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${$env.TELEGRAM_BOT_TOKEN}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ chat_id: item.telegramUserId, text: tgText })\n  });\n}\n\nconsole.log(`[TL_WEBINAR_DEBUG] -1h reminder sent to ${item.email}, joinUrl=${!!joinUrl}`);\nreturn [{ json: { ...item, reminder1hSent: true, joinUrl } }];"
+      },
+      "id": "node-reminder-1h",
+      "name": "Send -1h Reminder + Join Link",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 720]
+    },
+    {
+      "parameters": {
+        "amount": 2,
+        "unit": "hours"
+      },
+      "id": "node-wait-post-webinar",
+      "name": "Wait 2h After Webinar End",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1080, 900],
+      "notes": "Wait 1.5h (webinar duration) + 30min buffer = check attendance after event"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check attendance via Zoom API: did the registrant attend?\nconst item = $input.first().json;\nconst zoomAccountId = $env.ZOOM_ACCOUNT_ID;\nconst zoomClientId = $env.ZOOM_CLIENT_ID;\nconst zoomClientSecret = $env.ZOOM_CLIENT_SECRET;\n\nlet attended = false;\nlet attendanceDuration = 0;\n\nif (zoomAccountId && zoomClientId && zoomClientSecret) {\n  try {\n    const tokenResp = await $http.request({\n      method: 'POST',\n      url: 'https://zoom.us/oauth/token',\n      headers: { 'content-type': 'application/x-www-form-urlencoded' },\n      body: `grant_type=account_credentials&account_id=${zoomAccountId}`,\n      auth: { user: zoomClientId, password: zoomClientSecret }\n    });\n    const { access_token } = JSON.parse(tokenResp.body);\n\n    const absenteesResp = await $http.request({\n      method: 'GET',\n      url: `https://api.zoom.us/v2/past_webinars/${item.webinarId}/absentees`,\n      headers: { 'Authorization': `Bearer ${access_token}` }\n    });\n    const absentees = JSON.parse(absenteesResp.body);\n    const isAbsentee = (absentees.registrants || []).some(r => r.email === item.email);\n    attended = !isAbsentee;\n\n    if (attended) {\n      const attendeesResp = await $http.request({\n        method: 'GET',\n        url: `https://api.zoom.us/v2/past_webinars/${item.webinarId}/participants`,\n        headers: { 'Authorization': `Bearer ${access_token}` }\n      });\n      const attendees = JSON.parse(attendeesResp.body);\n      const me = (attendees.participants || []).find(p => p.user_email === item.email);\n      attendanceDuration = me?.duration || 0;\n    }\n  } catch (e) {\n    console.warn(`[TL_WEBINAR_DEBUG] Zoom attendance check failed: ${e.message} — defaulting to no-show`);\n  }\n}\n\nconsole.log(`[TL_WEBINAR_DEBUG] Attendance check: email=${item.email}, attended=${attended}, duration=${attendanceDuration}s`);\n\n// Update DB\nif ($env.PG_CONNECTION_STRING) {\n  // logged separately via Postgres node\n}\n\nreturn [{ json: { ...item, attended, attendanceDuration, segment: attended ? 'attended' : 'no_show' } }];"
+      },
+      "id": "node-check-attendance",
+      "name": "Zoom — Check Attendance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 900]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [{ "leftValue": "={{ $json.attended }}", "rightValue": true, "operator": { "type": "boolean", "operation": "equal" } }]
+        }
+      },
+      "id": "node-segment-branch",
+      "name": "Branch: Attended vs No-Show",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1520, 900]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ATTENDED segment: send replay + slides + soft CTA to consultation\nconst item = $input.first().json;\n\nif ($env.SENDGRID_API_KEY && $env.SENDGRID_TEMPLATE_WEBINAR_REPLAY) {\n  await $http.request({\n    method: 'POST',\n    url: 'https://api.sendgrid.com/v3/mail/send',\n    headers: { 'Authorization': `Bearer ${$env.SENDGRID_API_KEY}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      from: { email: $env.SENDGRID_FROM_EMAIL, name: $env.SENDGRID_FROM_NAME },\n      personalizations: [{ to: [{ email: item.email, name: item.fullName }], dynamic_template_data: {\n        first_name: item.firstName,\n        webinar_topic: item.webinarTopic,\n        attendance_duration_min: Math.round(item.attendanceDuration / 60),\n        replay_cta: true\n      }}],\n      template_id: $env.SENDGRID_TEMPLATE_WEBINAR_REPLAY\n    })\n  });\n}\n\n// Telegram nurture if opted in\nif (item.telegramOptIn && item.telegramUserId && $env.TELEGRAM_BOT_TOKEN) {\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${$env.TELEGRAM_BOT_TOKEN}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({\n      chat_id: item.telegramUserId,\n      text: `Спасибо, что был(а) на вебинаре «${item.webinarTopic}»! 🙏\\n\\nЗапись и слайды — в письме. Если есть вопросы — пиши, отвечу лично.`\n    })\n  });\n}\n\nconsole.log(`[TL_WEBINAR_DEBUG] Attended nurture sent to ${item.email}`);\nreturn [{ json: { ...item, nurtureSent: 'attended', nurtureStep: 1 } }];"
+      },
+      "id": "node-nurture-attended",
+      "name": "Nurture — Attended: Replay + CTA",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 800]
+    },
+    {
+      "parameters": {
+        "jsCode": "// NO-SHOW segment: send 'missed it' replay + reschedule offer\nconst item = $input.first().json;\n\nif ($env.SENDGRID_API_KEY && $env.SENDGRID_TEMPLATE_WEBINAR_NOSHOW) {\n  await $http.request({\n    method: 'POST',\n    url: 'https://api.sendgrid.com/v3/mail/send',\n    headers: { 'Authorization': `Bearer ${$env.SENDGRID_API_KEY}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      from: { email: $env.SENDGRID_FROM_EMAIL, name: $env.SENDGRID_FROM_NAME },\n      personalizations: [{ to: [{ email: item.email, name: item.fullName }], dynamic_template_data: {\n        first_name: item.firstName,\n        webinar_topic: item.webinarTopic,\n        replay_available: true\n      }}],\n      template_id: $env.SENDGRID_TEMPLATE_WEBINAR_NOSHOW\n    })\n  });\n}\n\nconsole.log(`[TL_WEBINAR_DEBUG] No-show email sent to ${item.email}`);\nreturn [{ json: { ...item, nurtureSent: 'noshow', nurtureStep: 1 } }];"
+      },
+      "id": "node-nurture-noshow",
+      "name": "Nurture — No-Show: Missed It + Replay",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1740, 1000]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE webinar_registrants SET attended = {{ $json.attended }}, attendance_duration_sec = {{ $json.attendanceDuration }}, segment = '{{ $json.segment }}', nurture_step = {{ $json.nurtureStep || 1 }}, updated_at = NOW() WHERE email = '{{ $json.email }}' AND webinar_id = '{{ $json.webinarId }}'"
+      },
+      "id": "node-db-update-attendance",
+      "name": "Postgres — Update Attendance",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [1960, 900],
+      "credentials": { "postgres": { "id": "postgres-tl", "name": "TL Postgres" } }
+    }
+  ],
+  "connections": {
+    "Zoom — Registration Webhook": { "main": [[{ "node": "Parse Zoom Registration", "type": "main", "index": 0 }]] },
+    "Parse Zoom Registration": { "main": [[{ "node": "Is URL Validation?", "type": "main", "index": 0 }]] },
+    "Is URL Validation?": {
+      "main": [
+        [{ "node": "Return Zoom Validation", "type": "main", "index": 0 }],
+        [{ "node": "Postgres — Save Registrant", "type": "main", "index": 0 }]
+      ]
+    },
+    "Postgres — Save Registrant": { "main": [[{ "node": "Send Confirmation + Calendar Invite", "type": "main", "index": 0 }]] },
+    "Send Confirmation + Calendar Invite": { "main": [[{ "node": "Telegram — Registration Alert (Opt-in)", "type": "main", "index": 0 }]] },
+    "Telegram — Registration Alert (Opt-in)": { "main": [[{ "node": "Wait Until -24h Before Webinar", "type": "main", "index": 0 }]] },
+    "Wait Until -24h Before Webinar": { "main": [[{ "node": "Send -24h Reminder", "type": "main", "index": 0 }]] },
+    "Send -24h Reminder": { "main": [[{ "node": "Wait Until -1h Before Webinar", "type": "main", "index": 0 }]] },
+    "Wait Until -1h Before Webinar": { "main": [[{ "node": "Send -1h Reminder + Join Link", "type": "main", "index": 0 }]] },
+    "Send -1h Reminder + Join Link": { "main": [[{ "node": "Wait 2h After Webinar End", "type": "main", "index": 0 }]] },
+    "Wait 2h After Webinar End": { "main": [[{ "node": "Zoom — Check Attendance", "type": "main", "index": 0 }]] },
+    "Zoom — Check Attendance": { "main": [[{ "node": "Branch: Attended vs No-Show", "type": "main", "index": 0 }]] },
+    "Branch: Attended vs No-Show": {
+      "main": [
+        [{ "node": "Nurture — Attended: Replay + CTA", "type": "main", "index": 0 }],
+        [{ "node": "Nurture — No-Show: Missed It + Replay", "type": "main", "index": 0 }]
+      ]
+    },
+    "Nurture — Attended: Replay + CTA": { "main": [[{ "node": "Postgres — Update Attendance", "type": "main", "index": 0 }]] },
+    "Nurture — No-Show: Missed It + Replay": { "main": [[{ "node": "Postgres — Update Attendance", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "meta": {
+    "description": "Zoom Webinar registration → confirm email + calendar → -24h/-1h reminders → attend check → segment (attended/noshow) → nurture sequences"
+  },
+  "tags": ["thought-leadership", "webinar", "funnel", "zoom", "nurture"]
+}

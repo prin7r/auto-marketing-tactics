@@ -1,0 +1,127 @@
+version: "3.9"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://cosmos:secret@postgres:5432/messengers
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  worker-broadcast:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/workers/broadcast-dispatcher.worker.js"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://cosmos:secret@postgres:5432/messengers
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker-bounce:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/workers/bounce-sync.worker.js"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://cosmos:secret@postgres:5432/messengers
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker-cleaner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/workers/list-cleaner.worker.js"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://cosmos:secret@postgres:5432/messengers
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker-dkim:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["node", "dist/workers/dkim-spf-checker.worker.js"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://cosmos:secret@postgres:5432/messengers
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: cosmos
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: messengers
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql
+      - ./migrations/002_views.sql:/docker-entrypoint-initdb.d/002_views.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cosmos -d messengers"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --save 60 1 --loglevel warning
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres_data:
+  redis_data:

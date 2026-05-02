@@ -1,0 +1,210 @@
+{
+  "name": "Content: Brief to Draft — SurferSEO + Claude Sonnet 4.6 + Notion Queue",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "content-brief-trigger",
+        "responseMode": "lastNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "node-webhook-trigger",
+      "name": "Webhook — Notion Calendar Entry",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [240, 300],
+      "notes": "Receives POST from Notion automation or manual trigger. Body: { topic, target_persona, market (ru|global|both), intent (tofu|mofu|bofu), target_url }"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalize incoming brief request\nconst body = $input.first().json;\n\nconst topic = (body.topic || '').trim();\nif (!topic) throw new Error('Missing required field: topic');\n\nconst persona = body.target_persona || 'SaaS B2B decision maker';\nconst market = body.market || 'both';\nconst intent = body.intent || 'tofu';\nconst targetUrl = body.target_url || '';\nconst requestId = `brief_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;\nconst language = (market === 'ru') ? 'ru' : (market === 'both' ? 'ru,en' : 'en');\n\nreturn [{\n  json: {\n    requestId,\n    topic,\n    persona,\n    market,\n    intent,\n    targetUrl,\n    language,\n    createdAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-validate-input",
+      "name": "Validate + Normalize Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SurferSEO: get keyword cluster for topic\n// Docs: https://docs.surferseo.com/reference/get-keyword-cluster\nconst surferKey = $env.SURFER_SEO_API_KEY;\nconst topic = $input.first().json.topic;\nconst market = $input.first().json.market;\n\nif (!surferKey) {\n  // Graceful degradation: return empty keywords, Claude will use its own knowledge\n  console.warn('[CONTENT_BRIEF_DEBUG] SurferSEO key missing — skipping keyword fetch');\n  return [{ json: { ...$input.first().json, keywords: [], surferSkipped: true } }];\n}\n\nconst locale = (market === 'ru') ? 'ru-RU' : 'en-US';\n\ntry {\n  const resp = await $http.request({\n    method: 'GET',\n    url: 'https://api.surferseo.com/v1/keywords',\n    headers: {\n      'Authorization': `Bearer ${surferKey}`,\n      'Content-Type': 'application/json'\n    },\n    qs: {\n      query: topic,\n      locale: locale,\n      limit: 20\n    }\n  });\n\n  const data = JSON.parse(resp.body || '{}');\n  const keywords = (data.data || []).map(k => ({\n    keyword: k.keyword || k.phrase,\n    volume: k.search_volume || k.volume || 0,\n    difficulty: k.keyword_difficulty || k.difficulty || 0,\n    intent: k.search_intent || 'informational'\n  })).sort((a, b) => b.volume - a.volume).slice(0, 15);\n\n  return [{ json: { ...$input.first().json, keywords, surferSkipped: false } }];\n} catch (err) {\n  console.warn(`[CONTENT_BRIEF_DEBUG] SurferSEO error: ${err.message} — continuing without keyword data`);\n  return [{ json: { ...$input.first().json, keywords: [], surferSkipped: true, surferError: err.message } }];\n}"
+      },
+      "id": "node-surfer-keywords",
+      "name": "SurferSEO — Keyword Cluster",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Sonnet 4.6: generate structured content brief\n// Model: claude-sonnet-4-6 (2026-04)\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst primaryKeywords = item.keywords.slice(0, 5).map(k => k.keyword).join(', ');\nconst secondaryKeywords = item.keywords.slice(5, 15).map(k => k.keyword).join(', ');\nconst topicVolume = item.keywords.length > 0 ? item.keywords[0].volume : 'unknown';\n\nconst intentGuide = {\n  tofu: 'educational, awareness-stage, no sales pitch, focus on problem definition and industry context',\n  mofu: 'solution-aware reader, compare approaches, include case study references, mild CTA toward free trial',\n  bofu: 'decision-ready reader, include pricing context, ROI framing, strong CTA, testimonials'\n};\n\nconst marketNote = item.market === 'ru'\n  ? 'Write for Russian-speaking audience. Reference Russian market context, Yandex/VK/Telegram ecosystem, RU regulations where relevant.'\n  : item.market === 'both'\n  ? 'Create brief for BOTH markets: (A) global English version and (B) Russian adaptation. Note RU-specific angle separately.'\n  : 'Write for global English-speaking SaaS/DTC audience.';\n\nconst systemPrompt = `You are a senior content strategist at a SaaS/DTC growth company. \nYou produce rigorous, data-backed content briefs that writers and AI systems use to create E-E-A-T compliant articles.\nYour briefs are structured, specific, and opinionated — never generic.`;\n\nconst userPrompt = `Create a detailed content brief for the following:\n\nTOPIC: ${item.topic}\nPERSONA: ${item.persona}\nINTENT: ${item.intent} — ${intentGuide[item.intent] || 'informational'}\nMARKET: ${marketNote}\nPRIMARY KEYWORDS: ${primaryKeywords || 'derive from topic'}\nSECONDARY KEYWORDS: ${secondaryKeywords || 'derive from topic'}\nESTIMATED SEARCH VOLUME (top keyword): ${topicVolume}\n\nReturn a JSON object with this exact schema:\n{\n  \"title\": \"<SEO title, 50-60 chars>\",\n  \"meta_description\": \"<155-160 chars>\",\n  \"slug\": \"<url-safe-slug>\",\n  \"target_word_count\": <number 1500-4000>,\n  \"reading_time_min\": <number>,\n  \"primary_keyword\": \"<string>\",\n  \"secondary_keywords\": [\"<string>\", ...],\n  \"semantic_keywords\": [\"<string>\", ...],\n  \"persona_description\": \"<2 sentences>\",\n  \"pain_point\": \"<what problem does this solve>\",\n  \"unique_angle\": \"<what makes this piece different from top 10 results>\",\n  \"h1\": \"<article headline>\",\n  \"h2_structure\": [\n    { \"heading\": \"<H2>\", \"subpoints\": [\"<bullet>\", \"<bullet>\"] },\n    ...\n  ],\n  \"intro_hook\": \"<first paragraph, 2-3 sentences, engaging>\",\n  \"data_points_needed\": [\"<stat or research to include>\", ...],\n  \"cta_recommendation\": \"<what CTA to include and where>\",\n  \"internal_link_topics\": [\"<related topic to link to>\", ...],\n  \"ru_adaptation_notes\": \"<Russian market specifics if applicable, else null>\",\n  \"estimated_surfer_score_target\": <70-85>\n}\n\nReturn ONLY the JSON object, no markdown fences, no extra text.`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-sonnet-4-6',\n    max_tokens: 2048,\n    system: systemPrompt,\n    messages: [{ role: 'user', content: userPrompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst rawText = result.content?.[0]?.text || '{}';\n\nlet brief;\ntry {\n  brief = JSON.parse(rawText);\n} catch (e) {\n  // Attempt to extract JSON from text\n  const match = rawText.match(/\\{[\\s\\S]+\\}/);\n  brief = match ? JSON.parse(match[0]) : { error: 'parse_failed', raw: rawText };\n}\n\nreturn [{ json: { ...item, brief, briefGeneratedAt: new Date().toISOString() } }];"
+      },
+      "id": "node-claude-brief",
+      "name": "Claude Sonnet 4.6 — Generate Brief",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Save brief to PostgreSQL briefs table\nconst item = $input.first().json;\nconst pgConn = $env.PG_CONNECTION_STRING;\n\n// n8n doesn't have native pg module in Code nodes — use HTTP to a pg proxy\n// or use the PostgreSQL node (separate node type)\n// This node serializes data for the PostgreSQL node that follows\n\nreturn [{ json: {\n  requestId: item.requestId,\n  topic: item.topic,\n  persona: item.persona,\n  market: item.market,\n  intent: item.intent,\n  keywords_json: JSON.stringify(item.keywords),\n  brief_json: JSON.stringify(item.brief),\n  status: 'pending_review',\n  created_at: item.createdAt\n}}];"
+      },
+      "id": "node-prepare-db",
+      "name": "Prepare DB Insert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 180]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "briefs",
+        "columns": "request_id,topic,persona,market,intent,keywords_json,brief_json,status,created_at",
+        "additionalFields": {}
+      },
+      "id": "node-pg-insert-brief",
+      "name": "PostgreSQL — Insert Brief",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [1340, 180],
+      "credentials": {
+        "postgres": {
+          "id": "pg-content-db",
+          "name": "Content DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Create Notion review card for the content brief\nconst item = $input.first().json;\nconst notionKey = $env.NOTION_API_KEY;\nconst dbId = $env.NOTION_DB_BRIEFS;\n\nif (!notionKey || !dbId) {\n  console.warn('[CONTENT_BRIEF_DEBUG] Notion not configured — skipping Notion card creation');\n  return [{ json: { ...item, notionSkipped: true } }];\n}\n\nconst brief = item.brief || {};\nconst now = new Date().toISOString();\n\nconst pageProps = {\n  Title: { title: [{ text: { content: brief.h1 || item.topic } }] },\n  Topic: { rich_text: [{ text: { content: item.topic } }] },\n  Status: { select: { name: 'Review Brief' } },\n  Market: { select: { name: item.market === 'both' ? 'RU + Global' : item.market.toUpperCase() } },\n  Intent: { select: { name: (item.intent || 'tofu').toUpperCase() } },\n  'Target Word Count': { number: brief.target_word_count || 2000 },\n  'Primary Keyword': { rich_text: [{ text: { content: brief.primary_keyword || '' } }] },\n  'Request ID': { rich_text: [{ text: { content: item.requestId } }] },\n  'Created At': { date: { start: now } }\n};\n\nconst pageBody = [\n  { object: 'block', type: 'heading_2', heading_2: { rich_text: [{ text: { content: 'Content Brief' } }] } },\n  { object: 'block', type: 'paragraph', paragraph: { rich_text: [{ text: { content: `Meta: ${brief.meta_description || ''}` } }] } },\n  { object: 'block', type: 'heading_3', heading_3: { rich_text: [{ text: { content: 'H2 Structure' } }] } },\n  ...(brief.h2_structure || []).map(h2 => ({\n    object: 'block',\n    type: 'bulleted_list_item',\n    bulleted_list_item: { rich_text: [{ text: { content: h2.heading } }] }\n  })),\n  { object: 'block', type: 'heading_3', heading_3: { rich_text: [{ text: { content: 'Unique Angle' } }] } },\n  { object: 'block', type: 'paragraph', paragraph: { rich_text: [{ text: { content: brief.unique_angle || '' } }] } },\n  { object: 'block', type: 'heading_3', heading_3: { rich_text: [{ text: { content: 'CTA Recommendation' } }] } },\n  { object: 'block', type: 'paragraph', paragraph: { rich_text: [{ text: { content: brief.cta_recommendation || '' } }] } }\n];\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.notion.com/v1/pages',\n  headers: {\n    'Authorization': `Bearer ${notionKey}`,\n    'Notion-Version': '2022-06-28',\n    'Content-Type': 'application/json'\n  },\n  body: JSON.stringify({\n    parent: { database_id: dbId },\n    properties: pageProps,\n    children: pageBody\n  })\n});\n\nconst notionPage = JSON.parse(resp.body);\nreturn [{ json: { ...item, notionPageId: notionPage.id, notionPageUrl: notionPage.url } }];"
+      },
+      "id": "node-notion-card",
+      "name": "Notion — Create Review Card",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Sonnet 4.6: generate full article draft from approved brief\n// This node fires AFTER human approves brief in Notion (status → 'Approved')\n// In a separate webhook or scheduled poll\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\nconst brief = item.brief || {};\n\nconst systemPrompt = `You are an expert content writer specializing in SaaS and DTC content marketing.\nYou write in a clear, direct, data-backed style. You include specific statistics, named tools, \nreal-world examples, and actionable advice. Your writing passes E-E-A-T review.\nNever use filler phrases like \"In today's world\" or \"In this article we will...\".\nStart strong. Use subheadings to aid scanning. Include a clear conclusion with one CTA.`;\n\nconst keywordsText = (brief.secondary_keywords || []).slice(0, 8).join(', ');\nconst h2Text = (brief.h2_structure || []).map((h, i) => `${i + 1}. ${h.heading}\\n${(h.subpoints || []).map(p => '   - ' + p).join('\\n')}`).join('\\n');\nconst dataPoints = (brief.data_points_needed || []).join('; ');\n\nconst userPrompt = `Write a complete ${brief.target_word_count || 2000}-word article using this brief:\n\nH1: ${brief.h1 || item.topic}\nMETA DESC: ${brief.meta_description || ''}\nPRIMARY KEYWORD: ${brief.primary_keyword || item.topic} (use 3-5 times naturally)\nSECONDARY KEYWORDS: ${keywordsText} (use each 1-2 times)\nPAIN POINT: ${brief.pain_point || ''}\nUNIQUE ANGLE: ${brief.unique_angle || ''}\nSTRUCTURE:\n${h2Text}\n\nINTRO HOOK: ${brief.intro_hook || ''}\nDATA POINTS TO INCLUDE: ${dataPoints}\nCTA: ${brief.cta_recommendation || ''}\nINTERNAL LINK TOPICS (add [LINK: topic] placeholder): ${(brief.internal_link_topics || []).join(', ')}\n\nFormat: Markdown with ## for H2, ### for H3. Include [LINK: topic] where internal links should go.\nDo not include the title (H1) in the output — start directly with the intro paragraph.\nTarget reading time: ${brief.reading_time_min || 8} minutes.`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-sonnet-4-6',\n    max_tokens: 4096,\n    system: systemPrompt,\n    messages: [{ role: 'user', content: userPrompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst draftMarkdown = result.content?.[0]?.text || '';\nconst wordCount = draftMarkdown.split(/\\s+/).length;\n\nreturn [{ json: {\n  ...item,\n  draftMarkdown,\n  wordCount,\n  draftGeneratedAt: new Date().toISOString()\n}}];"
+      },
+      "id": "node-claude-draft",
+      "name": "Claude Sonnet 4.6 — Write Draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SurferSEO: check on-page score of the draft\n// POST draft content to SurferSEO Content Editor API\nconst item = $input.first().json;\nconst surferKey = $env.SURFER_SEO_API_KEY;\n\nif (!surferKey || item.brief?.surferSkipped) {\n  return [{ json: { ...item, surferScore: null, surferScoreSkipped: true } }];\n}\n\ntry {\n  const resp = await $http.request({\n    method: 'POST',\n    url: 'https://api.surferseo.com/v1/content/score',\n    headers: {\n      'Authorization': `Bearer ${surferKey}`,\n      'Content-Type': 'application/json'\n    },\n    body: JSON.stringify({\n      content: item.draftMarkdown,\n      keyword: item.brief?.primary_keyword || item.topic,\n      locale: item.market === 'ru' ? 'ru-RU' : 'en-US'\n    })\n  });\n\n  const scoreData = JSON.parse(resp.body);\n  const score = scoreData.score || scoreData.content_score || null;\n  const passed = score !== null && score >= 70;\n\n  console.log(`[CONTENT_BRIEF_DEBUG] SurferSEO score: ${score} (threshold: 70, passed: ${passed})`);\n\n  return [{ json: { ...item, surferScore: score, surferScorePassed: passed } }];\n} catch (err) {\n  console.warn(`[CONTENT_BRIEF_DEBUG] SurferSEO score check failed: ${err.message}`);\n  return [{ json: { ...item, surferScore: null, surferScoreSkipped: true } }];\n}"
+      },
+      "id": "node-surfer-score",
+      "name": "SurferSEO — Score Draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 420]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "drafts",
+        "columns": "request_id,brief_request_id,draft_markdown,word_count,surfer_score,status,created_at",
+        "additionalFields": {}
+      },
+      "id": "node-pg-insert-draft",
+      "name": "PostgreSQL — Insert Draft",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [1780, 300],
+      "credentials": {
+        "postgres": {
+          "id": "pg-content-db",
+          "name": "Content DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Update Notion card: move to 'Draft Ready' status + add draft preview\nconst item = $input.first().json;\nconst notionKey = $env.NOTION_API_KEY;\nconst pageId = item.notionPageId;\n\nif (!notionKey || !pageId) {\n  return [{ json: { ...item, notionDraftUpdateSkipped: true } }];\n}\n\nconst preview = (item.draftMarkdown || '').slice(0, 1000) + (item.draftMarkdown?.length > 1000 ? '...' : '');\n\n// Update status\nawait $http.request({\n  method: 'PATCH',\n  url: `https://api.notion.com/v1/pages/${pageId}`,\n  headers: {\n    'Authorization': `Bearer ${notionKey}`,\n    'Notion-Version': '2022-06-28',\n    'Content-Type': 'application/json'\n  },\n  body: JSON.stringify({\n    properties: {\n      Status: { select: { name: 'Draft Ready' } },\n      'Word Count': { number: item.wordCount || 0 },\n      'Surfer Score': { number: item.surferScore || 0 }\n    }\n  })\n});\n\n// Append draft preview block\nawait $http.request({\n  method: 'PATCH',\n  url: `https://api.notion.com/v1/blocks/${pageId}/children`,\n  headers: {\n    'Authorization': `Bearer ${notionKey}`,\n    'Notion-Version': '2022-06-28',\n    'Content-Type': 'application/json'\n  },\n  body: JSON.stringify({\n    children: [\n      { object: 'block', type: 'divider', divider: {} },\n      { object: 'block', type: 'heading_2', heading_2: { rich_text: [{ text: { content: 'Draft Preview' } }] } },\n      { object: 'block', type: 'paragraph', paragraph: { rich_text: [{ text: { content: preview } }] } }\n    ]\n  })\n});\n\nreturn [{ json: { ...item, notionDraftUpdated: true } }];"
+      },
+      "id": "node-notion-draft-update",
+      "name": "Notion — Update Draft Status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Send Telegram alert to editorial team\nconst item = $input.first().json;\nconst botToken = $env.TELEGRAM_BOT_TOKEN;\nconst chatId = $env.TELEGRAM_ALERT_CHAT_ID;\n\nif (!botToken || !chatId) {\n  return [{ json: { ...item, telegramSkipped: true } }];\n}\n\nconst brief = item.brief || {};\nconst surferInfo = item.surferScore !== null\n  ? `SurferSEO: ${item.surferScore}/100 ${item.surferScorePassed ? '✅' : '⚠️'}`\n  : 'SurferSEO: skipped';\n\nconst msg = `📝 *New Draft Ready for Editorial Review*\n\n*Topic:* ${item.topic}\n*H1:* ${brief.h1 || item.topic}\n*Market:* ${item.market?.toUpperCase()}\n*Intent:* ${item.intent?.toUpperCase()}\n*Words:* ${item.wordCount || 0}\n*${surferInfo}*\n\n*Notion:* ${item.notionPageUrl || 'N/A'}\n*Request ID:* \\`${item.requestId}\\``;\n\nawait $http.request({\n  method: 'POST',\n  url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n  body: JSON.stringify({\n    chat_id: chatId,\n    text: msg,\n    parse_mode: 'Markdown'\n  }),\n  headers: { 'Content-Type': 'application/json' }\n});\n\nreturn [{ json: { ...item, telegramAlertSent: true } }];"
+      },
+      "id": "node-telegram-alert",
+      "name": "Telegram — Editorial Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2000, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ success: true, requestId: $json.requestId, notionPageUrl: $json.notionPageUrl, wordCount: $json.wordCount, surferScore: $json.surferScore }) }}"
+      },
+      "id": "node-respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2200, 300]
+    }
+  ],
+  "connections": {
+    "Webhook — Notion Calendar Entry": {
+      "main": [[{ "node": "Validate + Normalize Input", "type": "main", "index": 0 }]]
+    },
+    "Validate + Normalize Input": {
+      "main": [[{ "node": "SurferSEO — Keyword Cluster", "type": "main", "index": 0 }]]
+    },
+    "SurferSEO — Keyword Cluster": {
+      "main": [[{ "node": "Claude Sonnet 4.6 — Generate Brief", "type": "main", "index": 0 }]]
+    },
+    "Claude Sonnet 4.6 — Generate Brief": {
+      "main": [[
+        { "node": "Prepare DB Insert", "type": "main", "index": 0 },
+        { "node": "Notion — Create Review Card", "type": "main", "index": 0 }
+      ]]
+    },
+    "Prepare DB Insert": {
+      "main": [[{ "node": "PostgreSQL — Insert Brief", "type": "main", "index": 0 }]]
+    },
+    "Notion — Create Review Card": {
+      "main": [[{ "node": "Claude Sonnet 4.6 — Write Draft", "type": "main", "index": 0 }]]
+    },
+    "Claude Sonnet 4.6 — Write Draft": {
+      "main": [[{ "node": "SurferSEO — Score Draft", "type": "main", "index": 0 }]]
+    },
+    "SurferSEO — Score Draft": {
+      "main": [[
+        { "node": "PostgreSQL — Insert Draft", "type": "main", "index": 0 },
+        { "node": "Notion — Update Draft Status", "type": "main", "index": 0 }
+      ]]
+    },
+    "PostgreSQL — Insert Draft": {
+      "main": [[{ "node": "Telegram — Editorial Alert", "type": "main", "index": 0 }]]
+    },
+    "Notion — Update Draft Status": {
+      "main": [[{ "node": "Telegram — Editorial Alert", "type": "main", "index": 0 }]]
+    },
+    "Telegram — Editorial Alert": {
+      "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "last",
+    "executionTimeout": 300
+  },
+  "tags": [{ "name": "content-factory" }, { "name": "stage-1-plan" }, { "name": "stage-2-write" }],
+  "pinData": {}
+}

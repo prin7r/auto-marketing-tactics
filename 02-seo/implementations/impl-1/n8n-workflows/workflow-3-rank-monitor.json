@@ -1,0 +1,274 @@
+{
+  "name": "SEO — 3. Daily Rank Monitor (GSC + Яндекс.Вебмастер + Ahrefs → Slack Alert)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-daily",
+      "name": "Schedule — Daily 08:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://searchconsole.googleapis.com/webmasters/v3/sites/{{ encodeURIComponent($env.GSC_SITE_URL) }}/searchAnalytics/query",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"startDate\": \"{{ new Date(Date.now() - 2 * 86400000).toISOString().split('T')[0] }}\",\n  \"endDate\": \"{{ new Date(Date.now() - 1 * 86400000).toISOString().split('T')[0] }}\",\n  \"dimensions\": [\"query\", \"page\"],\n  \"rowLimit\": 500,\n  \"dimensionFilterGroups\": []\n}",
+        "options": {}
+      },
+      "id": "gsc-pull",
+      "name": "GSC — Search Analytics Pull",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 180],
+      "notes": "Google Search Console Data API v3 — TODO: configure OAuth2 credential with GSC service account"
+    },
+    {
+      "parameters": {
+        "url": "https://api.webmaster.yandex.net/v4/user/{{ $env.YANDEX_USER_ID }}/hosts/{{ $env.YANDEX_WEBMASTER_HOST_ID }}/query-analytics/list",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "OAuth {{ $env.YANDEX_WEBMASTER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"date_from\": \"{{ new Date(Date.now() - 2 * 86400000).toISOString().split('T')[0] }}\",\n  \"date_to\": \"{{ new Date(Date.now() - 1 * 86400000).toISOString().split('T')[0] }}\",\n  \"dimension\": [\"QUERY\", \"URL\"],\n  \"filters\": {},\n  \"limit\": 500,\n  \"offset\": 0\n}",
+        "options": {}
+      },
+      "id": "yandex-webmaster-pull",
+      "name": "Яндекс.Вебмастер — Query Analytics",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 360],
+      "notes": "Yandex Webmaster API v4 — https://yandex.ru/dev/webmaster/doc/dg/reference/hosts-query-analytics.html"
+    },
+    {
+      "parameters": {
+        "url": "https://api.ahrefs.com/v3/serp-overview/positions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "method": "GET",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer {{ $env.AHREFS_API_KEY }}" }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "target", "value": "={{ $env.TARGET_DOMAIN.replace('https://', '') }}" },
+            { "name": "mode", "value": "domain" },
+            { "name": "limit", "value": "500" },
+            { "name": "where", "value": "{\"and\":[{\"field\":\"pos\",\"is\":[\"lt\",50]}]}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ahrefs-positions",
+      "name": "Ahrefs — Keyword Positions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 540],
+      "notes": "Ahrefs API v3 — https://ahrefs.com/api/documentation"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT keyword, market, last_position, last_clicks, last_impressions, last_checked FROM rankings WHERE last_checked > NOW() - INTERVAL '2 days' ORDER BY last_impressions DESC LIMIT 500",
+        "options": {}
+      },
+      "id": "fetch-yesterday-rankings",
+      "name": "Fetch Yesterday's Rankings (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 720],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge GSC, Yandex, Ahrefs into unified ranking rows\n// and compute deltas vs yesterday's DB records\n\nconst gscData = $('GSC — Search Analytics Pull').first()?.json?.rows || [];\nconst yandexData = $('Яндекс.Вебмастер — Query Analytics').first()?.json?.queries || [];\nconst ahrefsData = $('Ahrefs — Keyword Positions').first()?.json?.positions || [];\nconst yesterdayRows = $('Fetch Yesterday's Rankings (Postgres)').all().map(r => r.json);\n\nconst yesterdayMap = {};\nfor (const row of yesterdayRows) {\n  yesterdayMap[`${row.market}:${row.keyword}`] = row;\n}\n\nconst anomalies = [];\nconst allUpdated = [];\n\n// Process GSC\nfor (const row of gscData) {\n  const keyword = (row.keys || [])[0] || '';\n  const pos = row.position || 0;\n  const clicks = row.clicks || 0;\n  const impressions = row.impressions || 0;\n  const key = `global:${keyword}`;\n  const prev = yesterdayMap[key];\n\n  allUpdated.push({\n    keyword,\n    market: 'global',\n    position: Math.round(pos * 10) / 10,\n    clicks,\n    impressions,\n    source: 'gsc'\n  });\n\n  if (prev) {\n    const clicksDelta = (clicks - (prev.last_clicks || 0)) / Math.max(prev.last_clicks || 1, 1);\n    const posDelta = pos - (prev.last_position || pos);\n    if (clicksDelta < -0.2 || posDelta > 5) {\n      anomalies.push({\n        keyword,\n        market: 'global',\n        source: 'GSC',\n        clicks_delta_pct: Math.round(clicksDelta * 100),\n        position_delta: Math.round(posDelta * 10) / 10,\n        current_position: Math.round(pos * 10) / 10,\n        current_clicks: clicks\n      });\n    }\n  }\n}\n\n// Process Yandex\nfor (const row of yandexData) {\n  const keyword = row.query || '';\n  const pos = row.avg_show_position || 0;\n  const clicks = row.clicks || 0;\n  const impressions = row.shows || 0;\n  const key = `ru:${keyword}`;\n  const prev = yesterdayMap[key];\n\n  allUpdated.push({\n    keyword,\n    market: 'ru',\n    position: Math.round(pos * 10) / 10,\n    clicks,\n    impressions,\n    source: 'yandex'\n  });\n\n  if (prev) {\n    const clicksDelta = (clicks - (prev.last_clicks || 0)) / Math.max(prev.last_clicks || 1, 1);\n    const posDelta = pos - (prev.last_position || pos);\n    if (clicksDelta < -0.2 || posDelta > 5) {\n      anomalies.push({\n        keyword,\n        market: 'ru',\n        source: 'Яндекс.Вебмастер',\n        clicks_delta_pct: Math.round(clicksDelta * 100),\n        position_delta: Math.round(posDelta * 10) / 10,\n        current_position: Math.round(pos * 10) / 10,\n        current_clicks: clicks\n      });\n    }\n  }\n}\n\n// Process Ahrefs\nfor (const row of ahrefsData) {\n  const keyword = row.keyword || '';\n  const pos = row.position || 0;\n  const key = `global:${keyword}`;\n  const prev = yesterdayMap[key];\n\n  if (prev) {\n    const posDelta = pos - (prev.last_position || pos);\n    if (posDelta > 10) {\n      anomalies.push({\n        keyword,\n        market: 'global',\n        source: 'Ahrefs',\n        clicks_delta_pct: null,\n        position_delta: posDelta,\n        current_position: pos,\n        current_clicks: null\n      });\n    }\n  }\n}\n\nreturn [{ json: { anomalies, allUpdated, has_anomalies: anomalies.length > 0 } }];"
+      },
+      "id": "compute-deltas",
+      "name": "Compute Deltas & Detect Anomalies",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO rankings (keyword, market, last_position, last_clicks, last_impressions, source, last_checked) SELECT keyword::text, market::text, position::numeric, clicks::int, impressions::int, source::text, NOW() FROM json_to_recordset('{{ JSON.stringify($json.allUpdated) }}'::json) AS t(keyword text, market text, position numeric, clicks int, impressions int, source text) ON CONFLICT (keyword, market) DO UPDATE SET last_position = EXCLUDED.last_position, last_clicks = EXCLUDED.last_clicks, last_impressions = EXCLUDED.last_impressions, last_checked = NOW()",
+        "options": {}
+      },
+      "id": "upsert-rankings",
+      "name": "Upsert Rankings (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [940, 300],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-anomalies",
+              "leftValue": "={{ $json.has_anomalies }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "anomaly-check",
+      "name": "Any Anomalies?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [940, 500]
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-6",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "You are an SEO analyst. Analyze these ranking anomalies detected today and write a concise Slack alert message (max 400 chars per anomaly).\n\nAnomalies:\n{{ JSON.stringify($json.anomalies, null, 2) }}\n\nFor each anomaly include: keyword, market (RU/Global), position change, clicks change, and one likely hypothesis (algorithm update, technical issue, competitor moved up, seasonal dip).\n\nFormat as Slack mrkdwn. Use :red_circle: for drops >10 positions, :large_orange_circle: for drops 5-10."
+            }
+          ]
+        }
+      },
+      "id": "claude-anomaly-summary",
+      "name": "Claude Sonnet 4.6 — Anomaly Summary",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.2,
+      "position": [1160, 460],
+      "credentials": {
+        "anthropicApi": { "id": "anthropic-creds", "name": "Anthropic API" }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "message",
+        "operation": "post",
+        "channel": "={{ $env.SLACK_SEO_ALERTS_CHANNEL }}",
+        "text": "*:bar_chart: SEO Rank Anomaly Alert — {{ new Date().toISOString().split('T')[0] }}*\n\n{{ $json.text || $json.content }}\n\n_Sources: GSC + Яндекс.Вебмастер + Ahrefs_",
+        "otherOptions": {}
+      },
+      "id": "slack-anomaly-alert",
+      "name": "Slack — Anomaly Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1380, 460],
+      "credentials": {
+        "slackOAuth2Api": { "id": "slack-creds", "name": "Slack OAuth2" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (pipeline, run_at, status, details) VALUES ('rank_monitor', NOW(), 'completed', '{{ $json.has_anomalies ? \"anomalies_detected\" : \"clean\" }}')",
+        "options": {}
+      },
+      "id": "log-rank-run",
+      "name": "Log Rank Run (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1600, 400],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule — Daily 08:00 UTC": {
+      "main": [
+        [
+          { "node": "GSC — Search Analytics Pull", "type": "main", "index": 0 },
+          { "node": "Яндекс.Вебмастер — Query Analytics", "type": "main", "index": 0 },
+          { "node": "Ahrefs — Keyword Positions", "type": "main", "index": 0 },
+          { "node": "Fetch Yesterday's Rankings (Postgres)", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "GSC — Search Analytics Pull": {
+      "main": [[{ "node": "Compute Deltas & Detect Anomalies", "type": "main", "index": 0 }]]
+    },
+    "Яндекс.Вебмастер — Query Analytics": {
+      "main": [[{ "node": "Compute Deltas & Detect Anomalies", "type": "main", "index": 0 }]]
+    },
+    "Ahrefs — Keyword Positions": {
+      "main": [[{ "node": "Compute Deltas & Detect Anomalies", "type": "main", "index": 0 }]]
+    },
+    "Fetch Yesterday's Rankings (Postgres)": {
+      "main": [[{ "node": "Compute Deltas & Detect Anomalies", "type": "main", "index": 0 }]]
+    },
+    "Compute Deltas & Detect Anomalies": {
+      "main": [
+        [{ "node": "Upsert Rankings (Postgres)", "type": "main", "index": 0 }],
+        [{ "node": "Any Anomalies?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Upsert Rankings (Postgres)": {
+      "main": [[{ "node": "Log Rank Run (Postgres)", "type": "main", "index": 0 }]]
+    },
+    "Any Anomalies?": {
+      "main": [
+        [{ "node": "Claude Sonnet 4.6 — Anomaly Summary", "type": "main", "index": 0 }],
+        [{ "node": "Log Rank Run (Postgres)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Claude Sonnet 4.6 — Anomaly Summary": {
+      "main": [[{ "node": "Slack — Anomaly Alert", "type": "main", "index": 0 }]]
+    },
+    "Slack — Anomaly Alert": {
+      "main": [[{ "node": "Log Rank Run (Postgres)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true
+  },
+  "staticData": {},
+  "tags": ["seo", "rank-monitor", "gsc", "yandex", "ahrefs"],
+  "versionId": "1.0.0",
+  "meta": {
+    "templateId": "seo-impl-1-workflow-3",
+    "instanceId": "local"
+  }
+}

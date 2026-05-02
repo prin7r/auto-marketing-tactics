@@ -1,0 +1,504 @@
+{
+  "name": "WF-1: Welcome Series (7-email nurture + re-engagement fork)",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "contact-signup",
+        "responseMode": "responseNode",
+        "options": { "rawBody": false }
+      },
+      "name": "Webhook: Contact Signup",
+      "type": "n8n-nodes-base.webhook",
+      "position": [180, 300],
+      "webhookId": "contact-signup-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-1 Step 1: Validate + normalize contact data\n// Detect geo_market: RU vs GLOBAL\nconst body = $input.first().json.body || $input.first().json;\n\nconst email = (body.email || '').toLowerCase().trim();\nconst phone = (body.phone || '').replace(/\\s+/g, '').trim();\nconst name = (body.name || body.first_name || '').trim();\nconst source = (body.source || 'unknown').trim();\nconst countryCode = (body.country_code || '').toUpperCase().trim();\n\nif (!email) throw new Error('[WF1_VALIDATE] email is required');\nif (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) throw new Error('[WF1_VALIDATE] invalid email format');\n\n// Detect RU market\nconst isRU = countryCode === 'RU' || phone.startsWith('+7') || phone.startsWith('8') && phone.length === 11;\nconst geoMarket = isRU ? 'RU' : 'GLOBAL';\n\n// Generate contact ID\nconst contactId = 'C-' + Date.now() + '-' + Math.random().toString(36).substr(2, 6).toUpperCase();\n\n// Schedule timestamps (ISO)\nconst now = new Date();\nconst schedule = {\n  d0: now.toISOString(),\n  d1: new Date(now.getTime() + 1  * 24 * 60 * 60 * 1000).toISOString(),\n  d3: new Date(now.getTime() + 3  * 24 * 60 * 60 * 1000).toISOString(),\n  d5: new Date(now.getTime() + 5  * 24 * 60 * 60 * 1000).toISOString(),\n  d7: new Date(now.getTime() + 7  * 24 * 60 * 60 * 1000).toISOString(),\n  d10: new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000).toISOString(),\n  d14: new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString()\n};\n\nreturn [{\n  contact_id: contactId,\n  email,\n  phone,\n  name,\n  source,\n  geo_market: geoMarket,\n  country_code: countryCode,\n  signed_up_at: now.toISOString(),\n  schedule,\n  has_engaged: false,\n  sequence_step: 0,\n  unsubscribe_token: Buffer.from(email + ':' + contactId).toString('base64')\n}];"
+      },
+      "name": "Code: Validate + Detect Market",
+      "type": "n8n-nodes-base.code",
+      "position": [400, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO contacts (contact_id, email, phone, name, source, geo_market, country_code, signed_up_at, sequence_step, unsubscribe_token, consent_global, consent_ru)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, true, $10)\nON CONFLICT (email) DO UPDATE SET\n  phone = EXCLUDED.phone,\n  name = EXCLUDED.name,\n  geo_market = EXCLUDED.geo_market,\n  updated_at = NOW()\nRETURNING id, contact_id, email, geo_market",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $json.contact_id,\n  $json.email,\n  $json.phone,\n  $json.name,\n  $json.source,\n  $json.geo_market,\n  $json.country_code,\n  $json.signed_up_at,\n  $json.unsubscribe_token,\n  $json.geo_market === 'RU'\n] }}"
+      },
+      "name": "PostgreSQL: Upsert Contact",
+      "type": "n8n-nodes-base.postgres",
+      "position": [620, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $('Code: Validate + Detect Market').first().json.geo_market }}", "operation": "equal", "value2": "RU" }]
+        }
+      },
+      "name": "IF: geo_market=RU?",
+      "type": "n8n-nodes-base.if",
+      "position": [840, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-1 GLOBAL Track: Call Claude claude-haiku-4-5 for D0 subject personalization\n// Uses prompt caching for batch efficiency\nconst contact = $('Code: Validate + Detect Market').first().json;\n\nconst prompt = `You are an email copywriter. Write a personalized welcome email subject line and first paragraph for a DTC e-commerce brand.\n\nContact profile:\n- Name: ${contact.name || 'there'}\n- Source: ${contact.source}\n- Market: GLOBAL\n\nRules:\n- Subject: max 50 chars, no emoji spam, curiosity-driven\n- Preview text: max 90 chars\n- First paragraph: 2-3 sentences, warm and brand-consistent\n- Language: English\n\nReturn JSON: {\"subject\": \"...\", \"preview_text\": \"...\", \"first_paragraph\": \"...\"}`;\n\nconst response = await fetch('https://api.anthropic.com/v1/messages', {\n  method: 'POST',\n  headers: {\n    'Content-Type': 'application/json',\n    'x-api-key': $env.ANTHROPIC_API_KEY,\n    'anthropic-version': '2023-06-01'\n  },\n  body: JSON.stringify({\n    model: 'claude-haiku-4-5',\n    max_tokens: 300,\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nif (!response.ok) throw new Error('[WF1_AI_GLOBAL] Anthropic API error: ' + response.status);\n\nconst data = await response.json();\nconst text = data.content[0].text;\nlet parsed;\ntry { parsed = JSON.parse(text); } catch(e) { parsed = { subject: 'Welcome to ' + ($env.APP_NAME || 'Our Brand'), preview_text: 'Great to have you here', first_paragraph: 'We are glad you joined us.' }; }\n\nreturn [{ ...contact, ai_copy: parsed }];"
+      },
+      "name": "Code: AI Personalize (Global)",
+      "type": "n8n-nodes-base.code",
+      "position": [1060, 180]
+    },
+    {
+      "parameters": {
+        "url": "https://track.customer.io/api/v1/identify",
+        "method": "PUT",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": {
+          "name": "Authorization",
+          "value": "=Basic {{ Buffer.from($env.CUSTOMERIO_SITE_ID + ':' + $env.CUSTOMERIO_API_KEY).toString('base64') }}"
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"id\": \"{{ $('Code: Validate + Detect Market').first().json.contact_id }}\",\n  \"email\": \"{{ $('Code: Validate + Detect Market').first().json.email }}\",\n  \"name\": \"{{ $('Code: Validate + Detect Market').first().json.name }}\",\n  \"source\": \"{{ $('Code: Validate + Detect Market').first().json.source }}\",\n  \"geo_market\": \"GLOBAL\",\n  \"signed_up_at\": {{ Math.floor(Date.now() / 1000) }},\n  \"ai_subject_d0\": \"{{ $('Code: AI Personalize (Global)').first().json.ai_copy.subject }}\"\n}"
+      },
+      "name": "Customer.io: Identify + Trigger Welcome",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1280, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-1 RU Track: Build welcome email D0 for Unisender\n// Also checks if ERID needed (only if message is promotional)\nconst contact = $('Code: Validate + Detect Market').first().json;\n\nconst prompt = `Ты email-копирайтер. Напиши персонализированное приветственное письмо для российского DTC интернет-магазина.\n\nПрофиль контакта:\n- Имя: ${contact.name || 'Привет'}\n- Источник: ${contact.source}\n- Рынок: RU\n\nПравила:\n- Тема: макс 50 символов, вызывает интерес, без спама эмодзи\n- Превью: макс 90 символов\n- Первый абзац: 2-3 предложения, тёплый тон\n- Язык: русский\n\nОтвет в JSON: {\"subject\": \"...\", \"preview_text\": \"...\", \"first_paragraph\": \"...\"}`;\n\nconst response = await fetch('https://api.anthropic.com/v1/messages', {\n  method: 'POST',\n  headers: {\n    'Content-Type': 'application/json',\n    'x-api-key': $env.ANTHROPIC_API_KEY,\n    'anthropic-version': '2023-06-01'\n  },\n  body: JSON.stringify({\n    model: 'claude-haiku-4-5',\n    max_tokens: 300,\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nif (!response.ok) throw new Error('[WF1_AI_RU] Anthropic API error: ' + response.status);\n\nconst data = await response.json();\nconst text = data.content[0].text;\nlet parsed;\ntry { parsed = JSON.parse(text); } catch(e) { parsed = { subject: 'Добро пожаловать!', preview_text: 'Рады видеть вас', first_paragraph: 'Спасибо, что присоединились к нам.' }; }\n\n// Welcome email is NOT promotional — no ERID needed\n// Promotional emails in WF-3 will get ERID from VK ORD\nreturn [{ ...contact, ai_copy: parsed, requires_erid: false }];"
+      },
+      "name": "Code: AI Personalize (RU)",
+      "type": "n8n-nodes-base.code",
+      "position": [1060, 420]
+    },
+    {
+      "parameters": {
+        "url": "https://api.unisender.com/ru/api/sendEmail",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key", "value": "={{ $env.UNISENDER_API_KEY }}" },
+            { "name": "format", "value": "json" },
+            { "name": "email", "value": "={{ $('Code: Validate + Detect Market').first().json.email }}" },
+            { "name": "sender_name", "value": "={{ $env.APP_NAME_RU || 'Ваш Бренд' }}" },
+            { "name": "sender_email", "value": "={{ $env.UNISENDER_FROM_EMAIL }}" },
+            { "name": "subject", "value": "={{ $('Code: AI Personalize (RU)').first().json.ai_copy.subject }}" },
+            { "name": "body", "value": "=<html><body><p>{{ $('Code: AI Personalize (RU)').first().json.ai_copy.first_paragraph }}</p><p>С уважением,<br>{{ $env.APP_NAME_RU }}</p><p style='font-size:11px;color:#888'>Вы получили это письмо, так как подписались на {{ $env.APP_NAME_RU }}. <a href='{{ $env.UNSUBSCRIBE_ENDPOINT }}?token={{ $('Code: Validate + Detect Market').first().json.unsubscribe_token }}'>Отписаться</a></p></body></html>" },
+            { "name": "list_id", "value": "={{ $env.UNISENDER_LIST_ID }}" }
+          ]
+        }
+      },
+      "name": "Unisender: Send Welcome D0 (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1280, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO sequences (contact_id, sequence_name, geo_market, started_at, current_step, status)\nVALUES ($1, 'welcome_series', $2, NOW(), 1, 'active')\nON CONFLICT (contact_id, sequence_name) DO NOTHING\nRETURNING id",
+        "additionalFields": {},
+        "queryParams": "={{ [\n  $('Code: Validate + Detect Market').first().json.contact_id,\n  $('Code: Validate + Detect Market').first().json.geo_market\n] }}"
+      },
+      "name": "PostgreSQL: Start Sequence",
+      "type": "n8n-nodes-base.postgres",
+      "position": [1500, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "amount": 1,
+        "unit": "days"
+      },
+      "name": "Wait: 1 Day (D1)",
+      "type": "n8n-nodes-base.wait",
+      "position": [1700, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.contact_id, c.email, c.name, c.geo_market, c.has_opened, c.has_clicked, s.current_step\nFROM contacts c\nJOIN sequences s ON s.contact_id = c.contact_id AND s.sequence_name = 'welcome_series'\nWHERE c.contact_id = $1 AND c.unsubscribed = false AND s.status = 'active'",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Validate + Detect Market').first().json.contact_id ] }}"
+      },
+      "name": "PostgreSQL: Check Engagement D1",
+      "type": "n8n-nodes-base.postgres",
+      "position": [1900, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $json.unsubscribed }}", "value2": false }]
+        }
+      },
+      "name": "IF: Still Active?",
+      "type": "n8n-nodes-base.if",
+      "position": [2100, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-1: Send D1 email — product education\n// Different content for GLOBAL vs RU\nconst contact = $input.first().json;\nconst isRU = contact.geo_market === 'RU';\n\nconst subject = isRU\n  ? `${contact.name || 'Привет'}! Вот что вы получите с нами`\n  : `${contact.name || 'Hey'}! Here's what you can expect from us`;\n\nconst body = isRU\n  ? `<html><body><h2>День 1: Как работает ${$env.APP_NAME_RU || 'наш магазин'}</h2><p>Сегодня расскажем о нашем ассортименте, доставке и эксклюзивных предложениях для подписчиков.</p><a href='${$env.APP_DOMAIN}/products?utm_source=email&utm_campaign=welcome_d1&utm_medium=email'>Посмотреть каталог →</a><p style='font-size:11px'><a href='${$env.UNSUBSCRIBE_ENDPOINT}?token=${contact.unsubscribe_token}'>Отписаться</a></p></body></html>`\n  : `<html><body><h2>Day 1: How ${$env.APP_NAME || 'Our Brand'} works</h2><p>Let us show you around — our bestsellers, shipping policy, and subscriber-only deals.</p><a href='https://${$env.APP_DOMAIN}/products?utm_source=email&utm_campaign=welcome_d1&utm_medium=email'>Browse our catalog →</a><p style='font-size:11px'><a href='${$env.UNSUBSCRIBE_ENDPOINT}?token=${contact.unsubscribe_token}'>Unsubscribe</a></p></body></html>`;\n\nreturn [{ ...contact, email_subject: subject, email_body: body }];"
+      },
+      "name": "Code: Build D1 Email",
+      "type": "n8n-nodes-base.code",
+      "position": [2300, 240]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $('PostgreSQL: Check Engagement D1').first().json.geo_market }}", "operation": "equal", "value2": "RU" }]
+        }
+      },
+      "name": "IF: RU Send D1?",
+      "type": "n8n-nodes-base.if",
+      "position": [2500, 240]
+    },
+    {
+      "parameters": {
+        "url": "https://api.unisender.com/ru/api/sendEmail",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key", "value": "={{ $env.UNISENDER_API_KEY }}" },
+            { "name": "format", "value": "json" },
+            { "name": "email", "value": "={{ $('Code: Build D1 Email').first().json.email }}" },
+            { "name": "sender_name", "value": "={{ $env.APP_NAME_RU }}" },
+            { "name": "sender_email", "value": "={{ $env.UNISENDER_FROM_EMAIL }}" },
+            { "name": "subject", "value": "={{ $('Code: Build D1 Email').first().json.email_subject }}" },
+            { "name": "body", "value": "={{ $('Code: Build D1 Email').first().json.email_body }}" },
+            { "name": "list_id", "value": "={{ $env.UNISENDER_LIST_ID }}" }
+          ]
+        }
+      },
+      "name": "Unisender: Send D1 (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2720, 180]
+    },
+    {
+      "parameters": {
+        "url": "https://track.customer.io/api/v1/events",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": {
+          "name": "Authorization",
+          "value": "=Basic {{ Buffer.from($env.CUSTOMERIO_SITE_ID + ':' + $env.CUSTOMERIO_API_KEY).toString('base64') }}"
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"id\": \"{{ $('PostgreSQL: Check Engagement D1').first().json.contact_id }}\",\n  \"name\": \"welcome_d1_trigger\",\n  \"data\": { \"step\": 1, \"day\": \"D1\" }\n}"
+      },
+      "name": "Customer.io: Trigger D1 (Global)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [2720, 300]
+    },
+    {
+      "parameters": {
+        "amount": 2,
+        "unit": "days"
+      },
+      "name": "Wait: 2 Days (D3)",
+      "type": "n8n-nodes-base.wait",
+      "position": [2940, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.contact_id, c.email, c.name, c.geo_market, c.has_opened, c.has_clicked, c.phone\nFROM contacts c\nJOIN sequences s ON s.contact_id = c.contact_id AND s.sequence_name = 'welcome_series'\nWHERE c.contact_id = $1 AND c.unsubscribed = false AND s.status = 'active'",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Validate + Detect Market').first().json.contact_id ] }}"
+      },
+      "name": "PostgreSQL: Check Engagement D3",
+      "type": "n8n-nodes-base.postgres",
+      "position": [3140, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "amount": 4,
+        "unit": "days"
+      },
+      "name": "Wait: D7 Check",
+      "type": "n8n-nodes-base.wait",
+      "position": [3340, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.contact_id, c.email, c.name, c.geo_market, c.has_opened, c.has_clicked, c.phone\nFROM contacts c\nJOIN sequences s ON s.contact_id = c.contact_id AND s.sequence_name = 'welcome_series'\nWHERE c.contact_id = $1 AND c.unsubscribed = false AND s.status = 'active'",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Validate + Detect Market').first().json.contact_id ] }}"
+      },
+      "name": "PostgreSQL: Check Engagement D7 (Fork Decision)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [3540, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $json.has_opened || $json.has_clicked }}", "value2": true }]
+        }
+      },
+      "name": "IF: Has Engaged by D7?",
+      "type": "n8n-nodes-base.if",
+      "position": [3740, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-1: ENGAGED PATH — continue email sequence D10, D14\n// Contact has opened or clicked — stay in email channel\nconst contact = $input.first().json;\nreturn [{ ...contact, fork: 'engaged', next_channel: 'email' }];"
+      },
+      "name": "Code: Fork = Engaged",
+      "type": "n8n-nodes-base.code",
+      "position": [3960, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// WF-1: RE-ENGAGEMENT FORK — no open/click by D7\n// Switch to SMS + Telegram/WhatsApp outreach\n// Strategy: one SMS ping + one Telegram/WhatsApp with offer\nconst contact = $input.first().json;\nconst isRU = contact.geo_market === 'RU';\n\nconst smsText = isRU\n  ? `Привет${contact.name ? ', ' + contact.name : ''}! Вы забыли заглянуть к нам. Специально для вас — скидка 10% на первый заказ: ${$env.APP_DOMAIN || 'yoursite.ru'}/?promo=WELCOME10`\n  : `Hey${contact.name ? ' ' + contact.name : ''}! Don't miss your welcome gift — 10% off your first order: https://${$env.APP_DOMAIN || 'yoursite.com'}/?promo=WELCOME10`;\n\nreturn [{ ...contact, fork: 're-engagement', sms_text: smsText, send_sms: !!contact.phone }];"
+      },
+      "name": "Code: Fork = Re-Engagement",
+      "type": "n8n-nodes-base.code",
+      "position": [3960, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $json.send_sms }}", "value2": true }]
+        }
+      },
+      "name": "IF: Has Phone for SMS?",
+      "type": "n8n-nodes-base.if",
+      "position": [4180, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $('Code: Fork = Re-Engagement').first().json.geo_market }}", "operation": "equal", "value2": "RU" }]
+        }
+      },
+      "name": "IF: RU SMS or Global?",
+      "type": "n8n-nodes-base.if",
+      "position": [4400, 360]
+    },
+    {
+      "parameters": {
+        "url": "https://sms.ru/sms/send",
+        "method": "POST",
+        "sendBody": true,
+        "bodyContentType": "form",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_id", "value": "={{ $env.SMSRU_API_ID }}" },
+            { "name": "to", "value": "={{ $('Code: Fork = Re-Engagement').first().json.phone }}" },
+            { "name": "msg", "value": "={{ $('Code: Fork = Re-Engagement').first().json.sms_text }}" },
+            { "name": "from", "value": "={{ $env.SMSRU_FROM }}" },
+            { "name": "test", "value": "={{ $env.SMSRU_TEST || '0' }}" },
+            { "name": "json", "value": "1" }
+          ]
+        }
+      },
+      "name": "SMS.ru: Re-engagement SMS (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [4620, 320]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "body": "={{ $('Code: Fork = Re-Engagement').first().json.sms_text }}",
+        "from": "={{ $env.TWILIO_FROM_NUMBER }}",
+        "to": "={{ $('Code: Fork = Re-Engagement').first().json.phone }}"
+      },
+      "name": "Twilio: Re-engagement SMS (Global)",
+      "type": "n8n-nodes-base.twilio",
+      "position": [4620, 440],
+      "credentials": { "twilioApi": { "name": "Twilio impl1" } }
+    },
+    {
+      "parameters": {
+        "amount": 3,
+        "unit": "days"
+      },
+      "name": "Wait: 3 Days to D10",
+      "type": "n8n-nodes-base.wait",
+      "position": [4840, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sequences SET current_step = 6, updated_at = NOW()\nWHERE contact_id = $1 AND sequence_name = 'welcome_series'\nRETURNING contact_id",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Validate + Detect Market').first().json.contact_id ] }}"
+      },
+      "name": "PostgreSQL: Mark D10",
+      "type": "n8n-nodes-base.postgres",
+      "position": [5040, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "amount": 4,
+        "unit": "days"
+      },
+      "name": "Wait: 4 Days to D14",
+      "type": "n8n-nodes-base.wait",
+      "position": [5240, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sequences SET current_step = 7, status = 'completed', completed_at = NOW(), updated_at = NOW()\nWHERE contact_id = $1 AND sequence_name = 'welcome_series'\nRETURNING contact_id;\n\nINSERT INTO audit_log (action, entity_type, entity_id, metadata)\nVALUES ('sequence_completed', 'contact', $1, '{\"sequence\":\"welcome_series\",\"final_step\":7}')",
+        "additionalFields": {},
+        "queryParams": "={{ [ $('Code: Validate + Detect Market').first().json.contact_id ] }}"
+      },
+      "name": "PostgreSQL: Complete Sequence D14",
+      "type": "n8n-nodes-base.postgres",
+      "position": [5440, 300],
+      "credentials": { "postgres": { "name": "PostgreSQL impl1" } }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"status\": \"accepted\", \"contact_id\": \"{{ $('Code: Validate + Detect Market').first().json.contact_id }}\", \"geo_market\": \"{{ $('Code: Validate + Detect Market').first().json.geo_market }}\" }"
+      },
+      "name": "Respond: 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [620, 500]
+    }
+  ],
+  "connections": {
+    "Webhook: Contact Signup": {
+      "main": [[{ "node": "Code: Validate + Detect Market", "type": "main", "index": 0 }]]
+    },
+    "Code: Validate + Detect Market": {
+      "main": [[{ "node": "PostgreSQL: Upsert Contact", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Upsert Contact": {
+      "main": [
+        [{ "node": "IF: geo_market=RU?", "type": "main", "index": 0 }],
+        [{ "node": "Respond: 200 OK", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF: geo_market=RU?": {
+      "main": [
+        [{ "node": "Code: AI Personalize (RU)", "type": "main", "index": 0 }],
+        [{ "node": "Code: AI Personalize (Global)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Code: AI Personalize (Global)": {
+      "main": [[{ "node": "Customer.io: Identify + Trigger Welcome", "type": "main", "index": 0 }]]
+    },
+    "Code: AI Personalize (RU)": {
+      "main": [[{ "node": "Unisender: Send Welcome D0 (RU)", "type": "main", "index": 0 }]]
+    },
+    "Customer.io: Identify + Trigger Welcome": {
+      "main": [[{ "node": "PostgreSQL: Start Sequence", "type": "main", "index": 0 }]]
+    },
+    "Unisender: Send Welcome D0 (RU)": {
+      "main": [[{ "node": "PostgreSQL: Start Sequence", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Start Sequence": {
+      "main": [[{ "node": "Wait: 1 Day (D1)", "type": "main", "index": 0 }]]
+    },
+    "Wait: 1 Day (D1)": {
+      "main": [[{ "node": "PostgreSQL: Check Engagement D1", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Check Engagement D1": {
+      "main": [[{ "node": "IF: Still Active?", "type": "main", "index": 0 }]]
+    },
+    "IF: Still Active?": {
+      "main": [
+        [{ "node": "Code: Build D1 Email", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Code: Build D1 Email": {
+      "main": [[{ "node": "IF: RU Send D1?", "type": "main", "index": 0 }]]
+    },
+    "IF: RU Send D1?": {
+      "main": [
+        [{ "node": "Unisender: Send D1 (RU)", "type": "main", "index": 0 }],
+        [{ "node": "Customer.io: Trigger D1 (Global)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Unisender: Send D1 (RU)": {
+      "main": [[{ "node": "Wait: 2 Days (D3)", "type": "main", "index": 0 }]]
+    },
+    "Customer.io: Trigger D1 (Global)": {
+      "main": [[{ "node": "Wait: 2 Days (D3)", "type": "main", "index": 0 }]]
+    },
+    "Wait: 2 Days (D3)": {
+      "main": [[{ "node": "PostgreSQL: Check Engagement D3", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Check Engagement D3": {
+      "main": [[{ "node": "Wait: D7 Check", "type": "main", "index": 0 }]]
+    },
+    "Wait: D7 Check": {
+      "main": [[{ "node": "PostgreSQL: Check Engagement D7 (Fork Decision)", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Check Engagement D7 (Fork Decision)": {
+      "main": [[{ "node": "IF: Has Engaged by D7?", "type": "main", "index": 0 }]]
+    },
+    "IF: Has Engaged by D7?": {
+      "main": [
+        [{ "node": "Code: Fork = Engaged", "type": "main", "index": 0 }],
+        [{ "node": "Code: Fork = Re-Engagement", "type": "main", "index": 0 }]
+      ]
+    },
+    "Code: Fork = Re-Engagement": {
+      "main": [[{ "node": "IF: Has Phone for SMS?", "type": "main", "index": 0 }]]
+    },
+    "IF: Has Phone for SMS?": {
+      "main": [
+        [{ "node": "IF: RU SMS or Global?", "type": "main", "index": 0 }],
+        [{ "node": "Wait: 3 Days to D10", "type": "main", "index": 0 }]
+      ]
+    },
+    "IF: RU SMS or Global?": {
+      "main": [
+        [{ "node": "SMS.ru: Re-engagement SMS (RU)", "type": "main", "index": 0 }],
+        [{ "node": "Twilio: Re-engagement SMS (Global)", "type": "main", "index": 0 }]
+      ]
+    },
+    "SMS.ru: Re-engagement SMS (RU)": {
+      "main": [[{ "node": "Wait: 3 Days to D10", "type": "main", "index": 0 }]]
+    },
+    "Twilio: Re-engagement SMS (Global)": {
+      "main": [[{ "node": "Wait: 3 Days to D10", "type": "main", "index": 0 }]]
+    },
+    "Code: Fork = Engaged": {
+      "main": [[{ "node": "Wait: 3 Days to D10", "type": "main", "index": 0 }]]
+    },
+    "Wait: 3 Days to D10": {
+      "main": [[{ "node": "PostgreSQL: Mark D10", "type": "main", "index": 0 }]]
+    },
+    "PostgreSQL: Mark D10": {
+      "main": [[{ "node": "Wait: 4 Days to D14", "type": "main", "index": 0 }]]
+    },
+    "Wait: 4 Days to D14": {
+      "main": [[{ "node": "PostgreSQL: Complete Sequence D14", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "tags": ["email", "welcome", "welcome-series", "dual-track", "ru", "global", "category-09"],
+  "meta": {
+    "description": "7-email welcome nurture with D7 re-engagement fork. Dual-track: RU (Unisender + SMS.ru) and GLOBAL (Customer.io + Twilio). Claude claude-haiku-4-5 personalizes D0 subject lines.",
+    "version": "1.0.0",
+    "impl": "impl-1",
+    "category": "09-email-sms-messengers"
+  }
+}

@@ -1,0 +1,376 @@
+{
+  "name": "RTB — 2. Bid Guardrails: CPM Spike Detection → Pause Placement",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger (every 15 min)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://reporting.api.dv360.google.com/v1/reports",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"metadata\": {\n    \"title\": \"CPM Guardrail Check\",\n    \"dataRange\": { \"range\": \"LAST_3_DAYS\" },\n    \"format\": \"CSV\"\n  },\n  \"params\": {\n    \"type\": \"TYPE_GENERAL\",\n    \"groupBys\": [\"FILTER_LINE_ITEM\", \"FILTER_DATE\"],\n    \"metrics\": [\"METRIC_CPM_FEE1_ADVERTISER\", \"METRIC_IMPRESSIONS\", \"METRIC_TOTAL_MEDIA_COST_ADVERTISER\"]\n  },\n  \"schedule\": { \"frequency\": \"ONE_TIME\" }\n}",
+        "options": {}
+      },
+      "id": "dv360-report-trigger",
+      "name": "DV360: Trigger CPM Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 200],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "dv360-google-oauth2",
+          "name": "DV360 Google OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://target.my.com/api/v2/statistics/campaigns/day.json?id={{ $env.MYTARGET_CAMPAIGN_ID }}&date_from={{ new Date(Date.now() - 3*86400000).toISOString().slice(0,10) }}&date_to={{ new Date().toISOString().slice(0,10) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.MYTARGET_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "mytarget-stats",
+      "name": "MyTarget: Fetch Campaign Stats",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 400]
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "seconds"
+      },
+      "id": "wait-dv360-report",
+      "name": "Wait: DV360 Report Processing",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [680, 200],
+      "webhookId": "wait-dv360-report"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://reporting.api.dv360.google.com/v1/reports/{{ $('DV360: Trigger CPM Report').item.json.key.reportId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "options": {}
+      },
+      "id": "dv360-report-download",
+      "name": "DV360: Download Report CSV",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 200],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "dv360-google-oauth2",
+          "name": "DV360 Google OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse DV360 CSV report and calculate per-placement CPM stats\n// Compare rolling 3-day baseline vs. last 24h CPM\n// Flag placements where CPM > baseline × CPM_SPIKE_MULTIPLIER\n\nconst spikeMultiplier = parseFloat($env.CPM_SPIKE_MULTIPLIER || '2.0');\nconst minImpressions = parseInt($env.CPM_MIN_IMPRESSIONS || '500');\n\n// Parse CSV (DV360 report format)\nconst csvText = $input.first().json.body || $input.first().json;\nconst lines = (typeof csvText === 'string' ? csvText : '').split('\\n').filter(Boolean);\n\nif (lines.length < 2) {\n  console.log('[CPM_GUARDRAIL] Empty DV360 report — skip');\n  return [{ json: { spikes: [], source: 'dv360', reportEmpty: true } }];\n}\n\nconst headers = lines[0].split(',').map(h => h.trim().replace(/^\"|\"$/g, ''));\nconst rows = lines.slice(1).map(line => {\n  const cols = line.split(',').map(c => c.trim().replace(/^\"|\"$/g, ''));\n  return Object.fromEntries(headers.map((h, i) => [h, cols[i]]));\n});\n\n// Group by line_item\nconst byPlacement = {};\nrows.forEach(row => {\n  const pid = row['Line Item ID'] || row['line_item'];\n  if (!pid) return;\n  if (!byPlacement[pid]) byPlacement[pid] = [];\n  byPlacement[pid].push({\n    date: row['Date'] || row['date'],\n    impressions: parseFloat(row['Impressions'] || row['impressions'] || 0),\n    cpm: parseFloat(row['eCPM'] || row['cpm'] || 0),\n    spend: parseFloat(row['Total Media Cost (Advertiser Currency)'] || 0)\n  });\n});\n\nconst today = new Date().toISOString().slice(0, 10);\nconst spikes = [];\n\nObject.entries(byPlacement).forEach(([placementId, data]) => {\n  const baseline = data.filter(d => d.date !== today);\n  const current = data.find(d => d.date === today);\n\n  if (!current || current.impressions < minImpressions) return;\n  if (baseline.length === 0) return;\n\n  const avgBaselineCpm = baseline.reduce((s, d) => s + d.cpm, 0) / baseline.length;\n  const ratio = current.cpm / (avgBaselineCpm || 1);\n\n  console.log(`[CPM_GUARDRAIL] Placement ${placementId}: current=${current.cpm.toFixed(2)}, baseline=${avgBaselineCpm.toFixed(2)}, ratio=${ratio.toFixed(2)}`);\n\n  if (ratio > spikeMultiplier) {\n    spikes.push({\n      placementId,\n      dsp: 'dv360',\n      currentCpm: current.cpm,\n      baselineCpm: avgBaselineCpm,\n      ratio,\n      impressions: current.impressions,\n      action: 'pause'\n    });\n  }\n});\n\nconsole.log(`[CPM_GUARDRAIL] DV360 spikes detected: ${spikes.length}`);\nreturn [{ json: { spikes, source: 'dv360' } }];"
+      },
+      "id": "analyze-dv360-cpm",
+      "name": "Analyze DV360 CPM Spikes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse MyTarget stats and detect CPM spikes\nconst spikeMultiplier = parseFloat($env.CPM_SPIKE_MULTIPLIER || '2.0');\nconst minImpressions = parseInt($env.CPM_MIN_IMPRESSIONS || '500');\n\nconst stats = $input.first().json;\nif (!stats || !Array.isArray(stats.items)) {\n  console.log('[CPM_GUARDRAIL] MyTarget: no stats items');\n  return [{ json: { spikes: [], source: 'mytarget' } }];\n}\n\nconst today = new Date().toISOString().slice(0, 10);\nconst baseline = stats.items.filter(d => d.date !== today && d.impressions >= minImpressions);\nconst todayStats = stats.items.find(d => d.date === today);\n\nconst spikes = [];\nif (todayStats && baseline.length > 0) {\n  const avgBaseline = baseline.reduce((s, d) => s + (d.cpm || 0), 0) / baseline.length;\n  const ratio = (todayStats.cpm || 0) / (avgBaseline || 1);\n  console.log(`[CPM_GUARDRAIL] MyTarget: cpm=${todayStats.cpm}, baseline=${avgBaseline.toFixed(2)}, ratio=${ratio.toFixed(2)}`);\n  if (ratio > spikeMultiplier && todayStats.impressions >= minImpressions) {\n    spikes.push({\n      placementId: $env.MYTARGET_CAMPAIGN_ID,\n      dsp: 'mytarget',\n      currentCpm: todayStats.cpm,\n      baselineCpm: avgBaseline,\n      ratio,\n      impressions: todayStats.impressions,\n      action: 'pause'\n    });\n  }\n}\n\nreturn [{ json: { spikes, source: 'mytarget' } }];"
+      },
+      "id": "analyze-mytarget-cpm",
+      "name": "Analyze MyTarget CPM Spikes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge spike lists from DV360 and MyTarget\nconst dv360 = $('Analyze DV360 CPM Spikes').item.json.spikes || [];\nconst mytarget = $('Analyze MyTarget CPM Spikes').item.json.spikes || [];\nconst allSpikes = [...dv360, ...mytarget];\n\nconsole.log(`[CPM_GUARDRAIL] Total spikes to action: ${allSpikes.length} (dv360: ${dv360.length}, mytarget: ${mytarget.length})`);\n\nreturn allSpikes.map(spike => ({ json: spike }));"
+      },
+      "id": "merge-spikes",
+      "name": "Merge All Spikes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-has-spikes",
+              "leftValue": "={{ $json.placementId }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-spikes",
+      "name": "Any Spikes?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "id": "check-dsp",
+              "leftValue": "={{ $json.dsp }}",
+              "rightValue": "dv360",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-by-dsp",
+      "name": "Route by DSP",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1780, 200]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://displayvideo.googleapis.com/v3/advertisers/{{ $env.DV360_ADVERTISER_ID }}/lineItems/{{ $json.placementId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"entityStatus\": \"ENTITY_STATUS_PAUSED\" }",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "updateMask", "value": "entityStatus" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "dv360-pause",
+      "name": "DV360: Pause Line Item",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 100],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "dv360-google-oauth2",
+          "name": "DV360 Google OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://target.my.com/api/v2/campaigns/{{ $json.placementId }}/package.json",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.MYTARGET_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={ \"status\": \"blocked\" }",
+        "options": {}
+      },
+      "id": "mytarget-pause",
+      "name": "MyTarget: Pause Campaign",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO rtb.alerts (alert_type, dsp, placement_id, current_cpm, baseline_cpm, ratio, impressions, actioned_at, status)\nVALUES ('cpm_spike', '{{ $json.dsp }}', '{{ $json.placementId }}', {{ $json.currentCpm }}, {{ $json.baselineCpm }}, {{ $json.ratio }}, {{ $json.impressions }}, NOW(), 'paused')",
+        "options": {}
+      },
+      "id": "log-alert",
+      "name": "Log Alert to PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2220, 200],
+      "credentials": {
+        "postgres": {
+          "id": "rtb-postgres-creds",
+          "name": "RTB PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "message": "=🚨 *CPM Spike Alert — Placement PAUSED*\n\nDSP: `{{ $json.dsp.toUpperCase() }}`\nPlacement: `{{ $json.placementId }}`\nCurrent CPM: ${{ $json.currentCpm.toFixed(2) }}\nBaseline CPM: ${{ $json.baselineCpm.toFixed(2) }}\nRatio: {{ $json.ratio.toFixed(1) }}× ⚠️\nImpressions: {{ $json.impressions.toLocaleString() }}\n\n✅ Placement has been auto-paused. Review and resume manually.",
+        "options": {}
+      },
+      "id": "slack-spike-alert",
+      "name": "Slack: CPM Spike Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [2440, 200],
+      "credentials": {
+        "slackApi": {
+          "id": "rtb-slack",
+          "name": "RTB Slack"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=🚨 CPM SPIKE — {{ $json.dsp.toUpperCase() }}\nPlacement {{ $json.placementId }} PAUSED\nCPM: ${{ $json.currentCpm.toFixed(2) }} ({{ $json.ratio.toFixed(1) }}× baseline)",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "telegram-alert",
+      "name": "Telegram: Spike Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2440, 360],
+      "credentials": {
+        "telegramApi": {
+          "id": "rtb-telegram",
+          "name": "RTB Telegram"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger (every 15 min)": {
+      "main": [
+        [
+          { "node": "DV360: Trigger CPM Report", "type": "main", "index": 0 },
+          { "node": "MyTarget: Fetch Campaign Stats", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "DV360: Trigger CPM Report": {
+      "main": [
+        [{ "node": "Wait: DV360 Report Processing", "type": "main", "index": 0 }]
+      ]
+    },
+    "Wait: DV360 Report Processing": {
+      "main": [
+        [{ "node": "DV360: Download Report CSV", "type": "main", "index": 0 }]
+      ]
+    },
+    "DV360: Download Report CSV": {
+      "main": [
+        [{ "node": "Analyze DV360 CPM Spikes", "type": "main", "index": 0 }]
+      ]
+    },
+    "MyTarget: Fetch Campaign Stats": {
+      "main": [
+        [{ "node": "Analyze MyTarget CPM Spikes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Analyze DV360 CPM Spikes": {
+      "main": [
+        [{ "node": "Merge All Spikes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Analyze MyTarget CPM Spikes": {
+      "main": [
+        [{ "node": "Merge All Spikes", "type": "main", "index": 0 }]
+      ]
+    },
+    "Merge All Spikes": {
+      "main": [
+        [{ "node": "Any Spikes?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Any Spikes?": {
+      "main": [
+        [{ "node": "Route by DSP", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Route by DSP": {
+      "main": [
+        [{ "node": "DV360: Pause Line Item", "type": "main", "index": 0 }],
+        [{ "node": "MyTarget: Pause Campaign", "type": "main", "index": 0 }]
+      ]
+    },
+    "DV360: Pause Line Item": {
+      "main": [
+        [{ "node": "Log Alert to PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "MyTarget: Pause Campaign": {
+      "main": [
+        [{ "node": "Log Alert to PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Alert to PostgreSQL": {
+      "main": [
+        [
+          { "node": "Slack: CPM Spike Alert", "type": "main", "index": 0 },
+          { "node": "Telegram: Spike Alert", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": ["rtb", "guardrails", "cpm", "brand-safety"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

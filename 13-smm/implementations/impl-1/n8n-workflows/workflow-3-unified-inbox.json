@@ -1,0 +1,421 @@
+{
+  "name": "SMM — 3. Unified Social Inbox: DM + Comment → Sentiment Tag → Route",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "meta-inbox",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-meta",
+      "name": "Webhook: Meta (IG/FB comment/DM)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 200],
+      "notes": "Meta Graph webhook subscriptions: messages, comments, mentions. Non-RF only."
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "tiktok-inbox",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-tiktok",
+      "name": "Webhook: TikTok Comment",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 340]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vk-inbox",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-vk",
+      "name": "Webhook: VK Comment / Message",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 480]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "telegram-inbox",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-telegram",
+      "name": "Webhook: Telegram Update",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 620]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "linkedin-inbox",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-linkedin",
+      "name": "Webhook: LinkedIn Comment",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 760]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize incoming message from any platform into a unified schema\nconst body = $json.body;\nconst platform = $json.headers['x-platform'] || 'unknown';\n\nlet normalized = { platform, raw: body, id: null, author_id: null, author_name: null, text: null, message_type: 'comment', created_at: new Date().toISOString(), parent_id: null };\n\nif (platform === 'instagram' || platform === 'facebook') {\n  const entry = body.entry?.[0];\n  const change = entry?.changes?.[0];\n  if (change?.field === 'comments') {\n    normalized = { ...normalized, id: change.value?.id, author_id: change.value?.from?.id, author_name: change.value?.from?.name, text: change.value?.message, message_type: 'comment', parent_id: change.value?.parent_id };\n  } else if (change?.field === 'messages') {\n    const msg = entry?.messaging?.[0];\n    normalized = { ...normalized, id: msg?.message?.mid, author_id: msg?.sender?.id, text: msg?.message?.text, message_type: 'dm' };\n  }\n} else if (platform === 'tiktok') {\n  normalized = { ...normalized, id: body.comment_id, author_id: body.user_id, author_name: body.nickname, text: body.text, message_type: 'comment', parent_id: body.video_id };\n} else if (platform === 'vk') {\n  const obj = body.object;\n  if (body.type === 'wall_comment_new') {\n    normalized = { ...normalized, id: String(obj.id), author_id: String(obj.from_id), text: obj.text, message_type: 'comment', parent_id: String(obj.post_id) };\n  } else if (body.type === 'message_new') {\n    const msg = obj.message;\n    normalized = { ...normalized, id: String(msg.id), author_id: String(msg.from_id), text: msg.text, message_type: 'dm' };\n  }\n} else if (platform === 'telegram') {\n  const msg = body.message || body.channel_post;\n  normalized = { ...normalized, id: String(msg?.message_id), author_id: String(msg?.from?.id), author_name: msg?.from?.first_name, text: msg?.text || msg?.caption, message_type: msg?.chat?.type === 'channel' ? 'comment' : 'dm' };\n} else if (platform === 'linkedin') {\n  normalized = { ...normalized, id: body.id, author_id: body.actor, text: body.message?.text, message_type: 'comment', parent_id: body.objectUrn };\n}\n\nif (!normalized.text) return [];\nreturn [{ json: normalized }];"
+      },
+      "id": "normalize-message",
+      "name": "Normalize Message (All Platforms)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 480]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO comments_dms (platform, external_id, author_id, author_name, text, message_type, parent_id, status, created_at, raw_payload)\nVALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', NOW(), $8::jsonb)\nON CONFLICT (platform, external_id) DO NOTHING\nRETURNING *",
+        "additionalFields": {
+          "queryParams": "={{ [$json.platform, $json.id, $json.author_id, $json.author_name || 'unknown', $json.text, $json.message_type, $json.parent_id, JSON.stringify($json.raw)] }}"
+        }
+      },
+      "id": "save-to-db",
+      "name": "Save to DB (comments_dms)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [720, 480],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            { "leftValue": "={{ $json.id }}", "rightValue": "", "operator": { "type": "string", "operation": "notEmpty" } }
+          ]
+        }
+      },
+      "id": "gate-new-message",
+      "name": "Gate: New Message (Skip Duplicate)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [940, 480]
+    },
+    {
+      "parameters": {
+        "model": "claude-haiku-4-5",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a social media community manager classifier. Analyze the message and return ONLY valid JSON (no markdown).\nSchema: { \"sentiment\": \"positive\"|\"neutral\"|\"negative\", \"score\": 0.0-1.0, \"intent\": \"complaint\"|\"question\"|\"praise\"|\"purchase_intent\"|\"spam\"|\"other\", \"language\": \"ru\"|\"en\"|\"other\", \"urgency\": \"low\"|\"medium\"|\"high\", \"auto_reply_eligible\": boolean, \"suggested_reply\": string|null }\nRules for auto_reply_eligible:\n- true if intent is 'question' or 'praise' AND sentiment is not 'negative'\n- false if intent is 'complaint' or urgency is 'high'\nFor suggested_reply: provide a brief, brand-friendly reply in the same language as the message. null if not auto_reply_eligible."
+            },
+            {
+              "role": "user",
+              "content": "Platform: {{ $('Normalize Message (All Platforms)').first().json.platform }}\nMessage type: {{ $('Normalize Message (All Platforms)').first().json.message_type }}\nText: {{ $('Normalize Message (All Platforms)').first().json.text }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "claude-haiku-classify",
+      "name": "Claude Haiku: Classify Sentiment + Intent",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [1160, 480],
+      "credentials": {
+        "anthropicApi": { "id": "anthropic-creds", "name": "Anthropic API" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.content[0].text;\nlet classification;\ntry {\n  classification = JSON.parse(raw);\n} catch(e) {\n  const stripped = raw.replace(/```json\\n?|```/g, '').trim();\n  classification = JSON.parse(stripped);\n}\nconst msg = $('Normalize Message (All Platforms)').first().json;\nconst dbRecord = $('Save to DB (comments_dms)').first().json;\nreturn [{ json: { ...classification, ...msg, db_id: dbRecord.id } }];"
+      },
+      "id": "parse-classification",
+      "name": "Parse Classification Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1380, 480]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE comments_dms SET\n  sentiment = $2, sentiment_score = $3, intent = $4,\n  language = $5, urgency = $6, auto_reply_eligible = $7,\n  suggested_reply = $8, status = CASE WHEN $7 THEN 'auto_queued' ELSE 'human_queue' END\nWHERE id = $1\nRETURNING *",
+        "additionalFields": {
+          "queryParams": "={{ [$json.db_id, $json.sentiment, $json.score, $json.intent, $json.language, $json.urgency, $json.auto_reply_eligible, $json.suggested_reply] }}"
+        }
+      },
+      "id": "update-classification-db",
+      "name": "Update Classification in DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1600, 480],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "conditions": [
+                  { "leftValue": "={{ $json.sentiment }}", "rightValue": "negative", "operator": { "type": "string", "operation": "equals" } }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "escalate"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  { "leftValue": "={{ $json.auto_reply_eligible }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true" } }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "auto_reply"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  { "leftValue": "={{ $json.intent }}", "rightValue": "purchase_intent", "operator": { "type": "string", "operation": "equals" } }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "purchase_intent"
+            }
+          ]
+        },
+        "options": { "fallbackOutput": "human_queue" }
+      },
+      "id": "route-by-classification",
+      "name": "Route: Escalate / Auto-Reply / Purchase / Human Queue",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1820, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "chat_id": "={{ $env.TELEGRAM_ALERT_CHAT_ID }}",
+          "text": "🚨 *Negative message — escalation required*\n\n*Platform:* {{ $json.platform }}\n*Type:* {{ $json.message_type }}\n*Author:* {{ $json.author_name || $json.author_id }}\n*Urgency:* {{ $json.urgency }}\n*Intent:* {{ $json.intent }}\n\n*Message:*\n{{ $json.text }}\n\n*Sentiment score:* {{ $json.score }}",
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "escalate-telegram-alert",
+      "name": "Alert: Escalate to Telegram (Community Manager)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2040, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE comments_dms SET status = 'escalated', escalated_at = NOW() WHERE id = $1",
+        "additionalFields": {
+          "queryParams": "={{ [$json.db_id] }}"
+        }
+      },
+      "id": "mark-escalated",
+      "name": "Mark Status: Escalated",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2260, 300],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "instagram", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "instagram" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "vk", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "vk" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.platform }}", "rightValue": "telegram", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "telegram" }
+          ]
+        },
+        "options": { "fallbackOutput": "none" }
+      },
+      "id": "route-auto-reply-platform",
+      "name": "Route Auto-Reply by Platform",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [2040, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $json.parent_id }}/replies",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer {{ $env.META_ACCESS_TOKEN }}" }]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": { "message": "={{ $json.suggested_reply }}" }
+      },
+      "id": "auto-reply-instagram",
+      "name": "Auto-Reply: Instagram Comment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2260, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.vk.com/method/wall.createComment",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "owner_id", "value": "=-{{ $env.VK_GROUP_ID }}" },
+            { "name": "post_id", "value": "={{ $json.parent_id }}" },
+            { "name": "message", "value": "={{ $json.suggested_reply }}" },
+            { "name": "reply_to_comment", "value": "={{ $json.id }}" },
+            { "name": "access_token", "value": "={{ $env.VK_ACCESS_TOKEN }}" },
+            { "name": "v", "value": "5.199" }
+          ]
+        }
+      },
+      "id": "auto-reply-vk",
+      "name": "Auto-Reply: VK Comment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2260, 520]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "chat_id": "={{ $json.author_id }}",
+          "text": "={{ $json.suggested_reply }}",
+          "reply_to_message_id": "={{ $json.id }}"
+        }
+      },
+      "id": "auto-reply-telegram",
+      "name": "Auto-Reply: Telegram DM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2260, 640]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE comments_dms SET status = 'auto_replied', auto_replied_at = NOW() WHERE id = $1",
+        "additionalFields": {
+          "queryParams": "={{ [$json.db_id] }}"
+        }
+      },
+      "id": "mark-auto-replied",
+      "name": "Mark Status: Auto-Replied",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2480, 520],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "chat_id": "={{ $env.TELEGRAM_ALERT_CHAT_ID }}",
+          "text": "💰 *Purchase Intent Detected!*\n\n*Platform:* {{ $json.platform }}\n*Author:* {{ $json.author_name || $json.author_id }}\n*Message:*\n{{ $json.text }}\n\n*Suggested reply:*\n{{ $json.suggested_reply }}",
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "purchase-intent-alert",
+      "name": "Alert: Purchase Intent → Sales Team",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2040, 660]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE comments_dms SET status = 'human_queue', queued_at = NOW() WHERE id = $1",
+        "additionalFields": {
+          "queryParams": "={{ [$json.db_id] }}"
+        }
+      },
+      "id": "mark-human-queue",
+      "name": "Mark Status: Human Queue",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2040, 820],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\": true}"
+      },
+      "id": "webhook-ack",
+      "name": "Webhook ACK (200 OK)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [460, 200]
+    }
+  ],
+  "connections": {
+    "Webhook: Meta (IG/FB comment/DM)": { "main": [[{ "node": "Webhook ACK (200 OK)", "type": "main", "index": 0 }, { "node": "Normalize Message (All Platforms)", "type": "main", "index": 0 }]] },
+    "Webhook: TikTok Comment": { "main": [[{ "node": "Webhook ACK (200 OK)", "type": "main", "index": 0 }, { "node": "Normalize Message (All Platforms)", "type": "main", "index": 0 }]] },
+    "Webhook: VK Comment / Message": { "main": [[{ "node": "Webhook ACK (200 OK)", "type": "main", "index": 0 }, { "node": "Normalize Message (All Platforms)", "type": "main", "index": 0 }]] },
+    "Webhook: Telegram Update": { "main": [[{ "node": "Webhook ACK (200 OK)", "type": "main", "index": 0 }, { "node": "Normalize Message (All Platforms)", "type": "main", "index": 0 }]] },
+    "Webhook: LinkedIn Comment": { "main": [[{ "node": "Webhook ACK (200 OK)", "type": "main", "index": 0 }, { "node": "Normalize Message (All Platforms)", "type": "main", "index": 0 }]] },
+    "Normalize Message (All Platforms)": { "main": [[{ "node": "Save to DB (comments_dms)", "type": "main", "index": 0 }]] },
+    "Save to DB (comments_dms)": { "main": [[{ "node": "Gate: New Message (Skip Duplicate)?", "type": "main", "index": 0 }]] },
+    "Gate: New Message (Skip Duplicate)?": {
+      "main": [[{ "node": "Claude Haiku: Classify Sentiment + Intent", "type": "main", "index": 0 }], []]
+    },
+    "Claude Haiku: Classify Sentiment + Intent": { "main": [[{ "node": "Parse Classification Result", "type": "main", "index": 0 }]] },
+    "Parse Classification Result": { "main": [[{ "node": "Update Classification in DB", "type": "main", "index": 0 }]] },
+    "Update Classification in DB": { "main": [[{ "node": "Route: Escalate / Auto-Reply / Purchase / Human Queue", "type": "main", "index": 0 }]] },
+    "Route: Escalate / Auto-Reply / Purchase / Human Queue": {
+      "escalate": [{ "node": "Alert: Escalate to Telegram (Community Manager)", "type": "main", "index": 0 }],
+      "auto_reply": [{ "node": "Route Auto-Reply by Platform", "type": "main", "index": 0 }],
+      "purchase_intent": [{ "node": "Alert: Purchase Intent → Sales Team", "type": "main", "index": 0 }],
+      "human_queue": [{ "node": "Mark Status: Human Queue", "type": "main", "index": 0 }]
+    },
+    "Alert: Escalate to Telegram (Community Manager)": { "main": [[{ "node": "Mark Status: Escalated", "type": "main", "index": 0 }]] },
+    "Route Auto-Reply by Platform": {
+      "instagram": [{ "node": "Auto-Reply: Instagram Comment", "type": "main", "index": 0 }],
+      "vk": [{ "node": "Auto-Reply: VK Comment", "type": "main", "index": 0 }],
+      "telegram": [{ "node": "Auto-Reply: Telegram DM", "type": "main", "index": 0 }]
+    },
+    "Auto-Reply: Instagram Comment": { "main": [[{ "node": "Mark Status: Auto-Replied", "type": "main", "index": 0 }]] },
+    "Auto-Reply: VK Comment": { "main": [[{ "node": "Mark Status: Auto-Replied", "type": "main", "index": 0 }]] },
+    "Auto-Reply: Telegram DM": { "main": [[{ "node": "Mark Status: Auto-Replied", "type": "main", "index": 0 }]] }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["smm", "unified-inbox", "sentiment", "community-management", "rf-compliant"],
+  "triggerCount": 5,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

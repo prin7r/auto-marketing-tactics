@@ -1,0 +1,144 @@
+{
+  "name": "Content: UGC Curation — Yotpo/Trustpilot Review → Sentiment → Auto-Post",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ugc-review-webhook",
+        "responseMode": "onReceived",
+        "options": { "rawBody": true }
+      },
+      "id": "node-ugc-webhook",
+      "name": "Webhook — New Review (Yotpo/Trustpilot)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [240, 300],
+      "notes": "Receives POST from Yotpo or Trustpilot webhook. Configure both to POST to this URL."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize review payload from Yotpo OR Trustpilot\nconst body = $input.first().json;\nconst source = body.source || (body.product_reviews ? 'yotpo' : body.reviews ? 'trustpilot' : 'unknown');\n\nlet review = {};\n\nif (source === 'yotpo' || body.product_reviews) {\n  // Yotpo webhook payload structure\n  const r = body.product_reviews?.[0] || body;\n  review = {\n    source: 'yotpo',\n    reviewId: String(r.id || r.review_id || Date.now()),\n    author: r.display_name || r.reviewer?.display_name || 'Anonymous',\n    rating: parseInt(r.score || r.rating || 0),\n    title: r.title || '',\n    content: r.content || r.body || '',\n    productName: r.product_title || r.product?.name || '',\n    verifiedPurchase: r.verified_buyer ?? true,\n    createdAt: r.created_at || new Date().toISOString()\n  };\n} else if (source === 'trustpilot' || body.reviews) {\n  // Trustpilot webhook payload structure\n  const r = body.reviews?.[0] || body;\n  review = {\n    source: 'trustpilot',\n    reviewId: String(r.id || Date.now()),\n    author: r.consumer?.displayName || 'Customer',\n    rating: r.stars || r.rating?.stars || 0,\n    title: r.title || '',\n    content: r.text || r.content || '',\n    productName: '',\n    verifiedPurchase: true,\n    createdAt: r.createdAt || r.created_at || new Date().toISOString()\n  };\n} else {\n  // Generic fallback\n  review = {\n    source: 'unknown',\n    reviewId: String(Date.now()),\n    author: body.author || 'Customer',\n    rating: parseInt(body.rating || body.stars || 0),\n    title: body.title || '',\n    content: body.content || body.text || body.body || '',\n    productName: body.product || '',\n    verifiedPurchase: false,\n    createdAt: new Date().toISOString()\n  };\n}\n\nif (!review.content || review.content.length < 10) {\n  throw new Error('[UGC_CURATION_DEBUG] Review content too short or empty — skipping');\n}\n\nreview.ugcJobId = `ugc_${review.source}_${review.reviewId}_${Date.now()}`;\n\nreturn [{ json: review }];"
+      },
+      "id": "node-normalize-review",
+      "name": "Normalize Review Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Haiku 4.5: sentiment classification + key quote extraction\n// Haiku 4.5 chosen: fast, cheap ($0.25/M input), sufficient for classification\nconst review = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst prompt = `Analyze this customer review and return a JSON classification.\n\nReview source: ${review.source}\nRating: ${review.rating}/5 stars\nTitle: ${review.title}\nContent: ${review.content}\nProduct: ${review.productName || 'N/A'}\n\nReturn JSON with these fields:\n{\n  \"sentiment\": \"positive\" | \"neutral\" | \"negative\",\n  \"sentiment_score\": <float 0.0-1.0, where 1.0 = very positive>,\n  \"is_ugc_eligible\": <boolean — true if: sentiment=positive AND rating>=4 AND content is specific/authentic>,\n  \"key_quote\": \"<best 15-25 word excerpt for social proof>\",\n  \"social_post_text\": \"<ready-to-post text: key_quote + attribution. Max 200 chars. Add star emoji for rating.>\",\n  \"topics_mentioned\": [\"<topic1>\", \"<topic2>\"],\n  \"language\": \"ru\" | \"en\" | \"other\",\n  \"rejection_reason\": \"<null if eligible, else brief reason>\"\n}\n\nRejection criteria: generic/vague praise, suspicious patterns, rating < 4, mentions competitors negatively, contains PII.\nReturn ONLY the JSON object.`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': anthropicKey,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-haiku-4-5',\n    max_tokens: 512,\n    messages: [{ role: 'user', content: prompt }]\n  })\n});\n\nconst result = JSON.parse(resp.body);\nconst raw = result.content?.[0]?.text || '{}';\n\nlet classification;\ntry {\n  const match = raw.match(/\\{[\\s\\S]+\\}/);\n  classification = match ? JSON.parse(match[0]) : {};\n} catch (e) {\n  console.warn(`[UGC_CURATION_DEBUG] Classification parse failed: ${e.message}`);\n  classification = { sentiment: 'neutral', is_ugc_eligible: false, sentiment_score: 0.5 };\n}\n\nconsole.log(`[UGC_CURATION_DEBUG] Review ${review.reviewId} — sentiment: ${classification.sentiment}, eligible: ${classification.is_ugc_eligible}, score: ${classification.sentiment_score}`);\n\nreturn [{ json: { ...review, classification } }];"
+      },
+      "id": "node-sentiment-classify",
+      "name": "Claude Haiku 4.5 — Sentiment + Eligibility",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "ugc-eligible-check",
+              "leftValue": "={{ $json.classification.is_ugc_eligible }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equal" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "node-eligibility-gate",
+      "name": "UGC Eligible?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Eligible: format UGC social post and distribute via Ayrshare\nconst item = $input.first().json;\nconst ayrKey = $env.AYRSHARE_API_KEY;\nconst botToken = $env.TELEGRAM_BOT_TOKEN;\nconst channelId = $env.TELEGRAM_CHANNEL_ID;\n\nconst cls = item.classification || {};\nconst postText = cls.social_post_text || `\"${cls.key_quote}\" — ${item.author}`;\nconst isRu = cls.language === 'ru';\n\n// Build platform-specific text\nconst stars = '⭐'.repeat(Math.min(item.rating, 5));\nconst socialText = `${stars}\\n\\n${postText}\\n\\n${isRu ? '#Отзывы #Клиенты' : '#CustomerReview #SocialProof'}`;\n\nconst results = [];\n\n// Post via Ayrshare (Twitter/X + LinkedIn + Facebook)\nif (ayrKey) {\n  try {\n    const resp = await $http.request({\n      method: 'POST',\n      url: 'https://app.ayrshare.com/api/post',\n      headers: {\n        'Authorization': `Bearer ${ayrKey}`,\n        'Content-Type': 'application/json'\n      },\n      body: JSON.stringify({\n        post: socialText,\n        platforms: ['twitter', 'linkedin', 'facebook'],\n        scheduleDate: new Date(Date.now() + 30 * 60 * 1000).toISOString() // 30min delay\n      })\n    });\n    const r = JSON.parse(resp.body);\n    results.push({ platform: 'ayrshare_multi', postId: r.id, status: r.status });\n  } catch (e) {\n    console.warn(`[UGC_CURATION_DEBUG] Ayrshare UGC post failed: ${e.message}`);\n    results.push({ platform: 'ayrshare_multi', error: e.message });\n  }\n}\n\n// Telegram channel (RU-only or both)\nif (botToken && channelId && (isRu || item.source === 'yotpo')) {\n  try {\n    await $http.request({\n      method: 'POST',\n      url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n      headers: { 'Content-Type': 'application/json' },\n      body: JSON.stringify({\n        chat_id: channelId,\n        text: socialText,\n        parse_mode: 'Markdown'\n      })\n    });\n    results.push({ platform: 'telegram', status: 'sent' });\n  } catch (e) {\n    console.warn(`[UGC_CURATION_DEBUG] Telegram UGC post failed: ${e.message}`);\n    results.push({ platform: 'telegram', error: e.message });\n  }\n}\n\nreturn [{ json: { ...item, ugcDistributed: true, ugcResults: results, distributedAt: new Date().toISOString() } }];"
+      },
+      "id": "node-post-ugc",
+      "name": "Post UGC to Social",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Not eligible (negative/neutral): alert support team via Telegram\nconst item = $input.first().json;\nconst botToken = $env.TELEGRAM_BOT_TOKEN;\nconst alertChat = $env.TELEGRAM_ALERT_CHAT_ID;\n\nif (!botToken || !alertChat) return [{ json: { ...item, alertSkipped: true } }];\n\nconst cls = item.classification || {};\nconst sentimentEmoji = cls.sentiment === 'negative' ? '🔴' : '🟡';\n\nconst msg = `${sentimentEmoji} *New ${cls.sentiment?.toUpperCase()} Review — Action Needed*\n\n*Source:* ${item.source}\n*Author:* ${item.author}\n*Rating:* ${'⭐'.repeat(Math.max(0, item.rating))}\n*Sentiment score:* ${cls.sentiment_score?.toFixed(2)}\n*Rejection reason:* ${cls.rejection_reason || 'N/A'}\n\n*Review:*\n\"${item.content?.slice(0, 300)}${item.content?.length > 300 ? '...' : ''}\"\n\n*Topics:* ${(cls.topics_mentioned || []).join(', ') || 'none'}\n*Review ID:* \\`${item.reviewId}\\``;\n\nawait $http.request({\n  method: 'POST',\n  url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n  headers: { 'Content-Type': 'application/json' },\n  body: JSON.stringify({ chat_id: alertChat, text: msg, parse_mode: 'Markdown' })\n});\n\nreturn [{ json: { ...item, supportAlerted: true } }];"
+      },
+      "id": "node-alert-support",
+      "name": "Telegram — Alert Support Team",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 440]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare data for PostgreSQL insert (normalize both branches)\nconst item = $input.first().json;\nconst cls = item.classification || {};\n\nreturn [{ json: {\n  ugc_job_id: item.ugcJobId,\n  source: item.source,\n  review_id: item.reviewId,\n  author: item.author,\n  rating: item.rating,\n  title: item.title || '',\n  content: item.content,\n  product_name: item.productName || '',\n  sentiment: cls.sentiment || 'unknown',\n  sentiment_score: cls.sentiment_score || 0,\n  is_ugc_eligible: cls.is_ugc_eligible ?? false,\n  key_quote: cls.key_quote || '',\n  social_post_text: cls.social_post_text || '',\n  topics_json: JSON.stringify(cls.topics_mentioned || []),\n  language: cls.language || 'en',\n  rejection_reason: cls.rejection_reason || null,\n  ugc_distributed: item.ugcDistributed ?? false,\n  distribution_results_json: JSON.stringify(item.ugcResults || []),\n  created_at: item.createdAt || new Date().toISOString()\n}}];"
+      },
+      "id": "node-prepare-pg",
+      "name": "Prepare PostgreSQL Insert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "ugc_reviews",
+        "columns": "ugc_job_id,source,review_id,author,rating,title,content,product_name,sentiment,sentiment_score,is_ugc_eligible,key_quote,social_post_text,topics_json,language,rejection_reason,ugc_distributed,distribution_results_json,created_at",
+        "additionalFields": {}
+      },
+      "id": "node-pg-ugc",
+      "name": "PostgreSQL — Save UGC Review",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.2,
+      "position": [1580, 300],
+      "credentials": {
+        "postgres": {
+          "id": "pg-content-db",
+          "name": "Content DB"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook — New Review (Yotpo/Trustpilot)": {
+      "main": [[{ "node": "Normalize Review Payload", "type": "main", "index": 0 }]]
+    },
+    "Normalize Review Payload": {
+      "main": [[{ "node": "Claude Haiku 4.5 — Sentiment + Eligibility", "type": "main", "index": 0 }]]
+    },
+    "Claude Haiku 4.5 — Sentiment + Eligibility": {
+      "main": [[{ "node": "UGC Eligible?", "type": "main", "index": 0 }]]
+    },
+    "UGC Eligible?": {
+      "main": [
+        [{ "node": "Post UGC to Social", "type": "main", "index": 0 }],
+        [{ "node": "Telegram — Alert Support Team", "type": "main", "index": 0 }]
+      ]
+    },
+    "Post UGC to Social": {
+      "main": [[{ "node": "Prepare PostgreSQL Insert", "type": "main", "index": 0 }]]
+    },
+    "Telegram — Alert Support Team": {
+      "main": [[{ "node": "Prepare PostgreSQL Insert", "type": "main", "index": 0 }]]
+    },
+    "Prepare PostgreSQL Insert": {
+      "main": [[{ "node": "PostgreSQL — Save UGC Review", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "last",
+    "executionTimeout": 60
+  },
+  "tags": [{ "name": "content-factory" }, { "name": "stage-6-ugc" }],
+  "pinData": {}
+}

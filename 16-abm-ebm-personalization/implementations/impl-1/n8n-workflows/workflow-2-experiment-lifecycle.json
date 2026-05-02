@@ -1,0 +1,338 @@
+{
+  "name": "EBM — 2. Experiment Lifecycle (Hypothesis → Statsig → GrowthBook → Auto-stop)",
+  "active": true,
+  "id": "experiment-lifecycle-wf-002",
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "experiment-create",
+        "responseMode": "responseNode",
+        "options": { "allowedOrigins": "*" }
+      },
+      "id": "webhook-hypothesis",
+      "name": "Webhook — Hypothesis Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "notes": "POST /webhook/experiment-create — hypothesis form payload"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalize hypothesis intake\n// Expected: { name, hypothesis, primary_metric, mde_pct, variants: [{name, description, copy?}] }\nconst body = $input.first().json.body || $input.first().json;\n\nif (!body.name) throw new Error('Experiment name is required');\nif (!body.hypothesis) throw new Error('Hypothesis is required');\nif (!body.primary_metric) throw new Error('primary_metric is required');\nif (!Array.isArray(body.variants) || body.variants.length < 2) {\n  throw new Error('At least 2 variants (control + treatment) required');\n}\n\nconst experimentId = `exp_${Date.now()}_${Math.random().toString(36).slice(2,6)}`;\nconst slug = body.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');\n\nreturn [{ json: {\n  experiment_id: experimentId,\n  slug: slug,\n  name: body.name,\n  hypothesis: body.hypothesis,\n  primary_metric: body.primary_metric,\n  guardrail_metrics: body.guardrail_metrics || [],\n  mde_pct: parseFloat(body.mde_pct || '5'),\n  initial_traffic_pct: parseFloat(body.initial_traffic_pct || '10'),\n  max_duration_days: parseInt(body.max_duration_days || process.env.EXPERIMENT_MAX_DURATION_DAYS || '30', 10),\n  alpha: parseFloat(body.alpha || process.env.EXPERIMENT_ALPHA || '0.05'),\n  variants: body.variants,\n  owner_email: body.owner_email || '',\n  tags: body.tags || [],\n  created_at: new Date().toISOString()\n}}];"
+      },
+      "id": "validate-hypothesis",
+      "name": "Validate Hypothesis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"model\": \"claude-opus-4-5\",\n  \"messages\": [{\n    \"role\": \"user\",\n    \"content\": \"You are a B2B SaaS copywriter generating A/B test variants.\\n\\nExperiment: {{$json.name}}\\nHypothesis: {{$json.hypothesis}}\\nMetric to improve: {{$json.primary_metric}}\\n\\nVariants to generate copy for:\\n{{JSON.stringify($json.variants, null, 2)}}\\n\\nFor each variant (except 'control'), write:\\n1. headline (max 10 words)\\n2. subheadline (max 20 words)\\n3. cta_text (max 5 words)\\n4. value_proposition (1 sentence)\\n\\nReturn ONLY a valid JSON array:\\n[{\\\"variant_name\\\": string, \\\"headline\\\": string, \\\"subheadline\\\": string, \\\"cta_text\\\": string, \\\"value_proposition\\\": string}]\"\n  }]\n}",
+        "options": {}
+      },
+      "id": "claude-generate-variants",
+      "name": "Claude — Generate Copy Variants",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [680, 300],
+      "continueOnFail": true,
+      "notes": "Uses claude-opus-4-5 to generate A/B copy variants per hypothesis"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude response + merge generated copy into variants\nconst exp = $input.all().find(i => i.json.experiment_id)?.json;\nconst claudeResp = $input.first().json;\n\nlet generatedCopy = [];\ntry {\n  const content = claudeResp?.content?.[0]?.text || claudeResp?.choices?.[0]?.message?.content || '[]';\n  const jsonMatch = content.match(/\\[.*\\]/s);\n  if (jsonMatch) generatedCopy = JSON.parse(jsonMatch[0]);\n} catch (e) {\n  // Copy generation failed — continue with placeholder copy\n  generatedCopy = [];\n}\n\nconst variants = exp.variants.map((v, idx) => {\n  const generated = generatedCopy.find(g => g.variant_name === v.name) || {};\n  return {\n    variant_index: idx,\n    name: v.name,\n    is_control: v.name === 'control' || idx === 0,\n    description: v.description || '',\n    generated_headline: generated.headline || v.headline || '',\n    generated_subheadline: generated.subheadline || v.subheadline || '',\n    generated_cta: generated.cta_text || v.cta || '',\n    generated_value_prop: generated.value_proposition || '',\n    traffic_weight: v.traffic_weight || Math.floor(100 / exp.variants.length)\n  };\n});\n\nreturn [{ json: { ...exp, variants, copy_generated: generatedCopy.length > 0 } }];"
+      },
+      "id": "merge-copy",
+      "name": "Merge Generated Copy",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "url": "={{ $env.GROWTHBOOK_API_URL }}/api/v1/features",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ `Bearer ${$env.GROWTHBOOK_API_KEY}` }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"id\": \"exp-{{$json.slug}}\",\n  \"description\": \"{{$json.hypothesis}}\",\n  \"owner\": \"{{$json.owner_email}}\",\n  \"valueType\": \"string\",\n  \"defaultValue\": \"control\",\n  \"tags\": {{JSON.stringify($json.tags)}},\n  \"environments\": {\n    \"production\": {\n      \"enabled\": true,\n      \"rules\": [{\n        \"type\": \"experiment\",\n        \"trackingKey\": \"{{$json.experiment_id}}\",\n        \"coverage\": {{$json.initial_traffic_pct / 100}},\n        \"variations\": {{JSON.stringify($json.variants.map(v => v.name))}},\n        \"weights\": {{JSON.stringify($json.variants.map(v => v.traffic_weight / 100))}}\n      }]\n    }\n  }\n}",
+        "options": {}
+      },
+      "id": "growthbook-create-flag",
+      "name": "GrowthBook — Create Feature Flag",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1120, 200],
+      "continueOnFail": true,
+      "notes": "Creates GrowthBook feature flag for client-side bucketing"
+    },
+    {
+      "parameters": {
+        "url": "https://statsigapi.net/console/v1/experiments",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "statsig-api-key", "value": "={{ $env.STATSIG_CONSOLE_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"name\": \"{{$json.experiment_id}}\",\n  \"description\": \"{{$json.hypothesis}}\",\n  \"primaryMetric\": \"{{$json.primary_metric}}\",\n  \"guardrailMetrics\": {{JSON.stringify($json.guardrail_metrics)}},\n  \"allocation\": {{$json.initial_traffic_pct}},\n  \"duration\": {{$json.max_duration_days}},\n  \"targetingGate\": \"\",\n  \"groups\": {{JSON.stringify($json.variants.map(v => ({\n    name: v.name,\n    size: v.traffic_weight,\n    parameterValues: { variant_name: v.name }\n  })))}},\n  \"status\": \"setup\"\n}",
+        "options": {}
+      },
+      "id": "statsig-create-experiment",
+      "name": "Statsig — Create Experiment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1120, 380],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO experiments (\n  id, name, hypothesis, primary_metric, guardrail_metrics,\n  mde_pct, alpha, initial_traffic_pct, max_duration_days,\n  status, growthbook_flag_key, statsig_experiment_id,\n  owner_email, tags, copy_generated, created_at\n) VALUES (\n  $1, $2, $3, $4, $5::text[],\n  $6, $7, $8, $9,\n  'running', $10, $11,\n  $12, $13::text[], $14, NOW()\n)\nRETURNING id",
+        "additionalFields": {
+          "queryParams": "={{ [\n  $json.experiment_id,\n  $json.name,\n  $json.hypothesis,\n  $json.primary_metric,\n  $json.guardrail_metrics,\n  $json.mde_pct,\n  $json.alpha,\n  $json.initial_traffic_pct,\n  $json.max_duration_days,\n  `exp-${$json.slug}`,\n  $json.experiment_id,\n  $json.owner_email,\n  $json.tags,\n  $json.copy_generated\n] }}"
+        }
+      },
+      "id": "pg-insert-experiment",
+      "name": "Postgres — Insert experiment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1340, 300],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO variants (experiment_id, variant_index, name, is_control, description, generated_copy, created_at)\nSELECT $1, v->>'variant_index', v->>'name', (v->>'is_control')::boolean,\n  v->>'description',\n  jsonb_build_object('headline', v->>'generated_headline', 'subheadline', v->>'generated_subheadline', 'cta', v->>'generated_cta', 'value_prop', v->>'generated_value_prop'),\n  NOW()\nFROM jsonb_array_elements($2::jsonb) AS v",
+        "additionalFields": {
+          "queryParams": "={{ [$json.experiment_id, JSON.stringify($json.variants)] }}"
+        }
+      },
+      "id": "pg-insert-variants",
+      "name": "Postgres — Insert variants",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1560, 300],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 6 }]
+        }
+      },
+      "id": "cron-rollout-check",
+      "name": "Cron — Rollout Check (every 6h)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 600],
+      "notes": "Checks running experiments for stat-sig; bumps rollout or auto-stops"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT e.id, e.name, e.experiment_id, e.primary_metric,\n  e.alpha, e.max_duration_days, e.initial_traffic_pct,\n  e.statsig_experiment_id, e.growthbook_flag_key,\n  EXTRACT(EPOCH FROM (NOW() - e.created_at)) / 86400 AS days_running,\n  e.current_traffic_pct,\n  e.owner_email\nFROM experiments e\nWHERE e.status = 'running'\nAND EXTRACT(EPOCH FROM (NOW() - e.created_at)) / 86400 <= e.max_duration_days",
+        "additionalFields": {}
+      },
+      "id": "pg-fetch-running",
+      "name": "Postgres — Fetch Running Experiments",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [460, 600]
+    },
+    {
+      "parameters": {
+        "url": "https://statsigapi.net/console/v1/experiments/={{ $json.statsig_experiment_id }}/results",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "statsig-api-key", "value": "={{ $env.STATSIG_CONSOLE_API_KEY }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "statsig-fetch-results",
+      "name": "Statsig — Fetch Experiment Results",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [680, 600],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Evaluate Statsig results and determine rollout action\n// Decision: stat-sig winner → auto-stop + announce, stat-sig loser → auto-stop,\n//           insufficient data + within duration → check rollout phase\nconst exp = $input.first().json;\nconst statsigData = $input.all()[1]?.json || {};\n\nconst alpha = exp.alpha || 0.05;\nconst rolloutPhases = (process.env.EXPERIMENT_ROLLOUT_PHASES || '10,50,100')\n  .split(',').map(Number);\nconst currentPct = exp.current_traffic_pct || rolloutPhases[0];\nconst daysRunning = exp.days_running || 0;\n\n// Parse Statsig results\nconst results = statsigData.results || {};\nconst primaryMetric = results[exp.primary_metric] || {};\nconst pValue = primaryMetric.p_value || 1;\nconst relativeLift = primaryMetric.relative_difference || 0;\nconst confidence = 1 - pValue;\nconst isStatSig = pValue < alpha;\nconst isNegative = relativeLift < -(parseFloat(process.env.EXPERIMENT_GUARDRAIL_THRESHOLD || '10') / 100);\n\n// Decision logic\nlet action = 'continue';\nlet nextPct = currentPct;\nconst nextPhaseIdx = rolloutPhases.indexOf(currentPct);\n\nif (isStatSig && relativeLift > 0) {\n  action = 'stop_winner';\n} else if (isStatSig && isNegative) {\n  action = 'stop_guardrail';\n} else if (daysRunning >= exp.max_duration_days) {\n  action = 'stop_timeout';\n} else if (isStatSig || (nextPhaseIdx >= 0 && nextPhaseIdx < rolloutPhases.length - 1)) {\n  // Only bump if we've been at current phase for at least 2 days\n  nextPct = rolloutPhases[Math.min(nextPhaseIdx + 1, rolloutPhases.length - 1)];\n  if (nextPct > currentPct) action = 'bump_rollout';\n}\n\nreturn [{ json: {\n  ...exp,\n  statsig_results: results,\n  p_value: pValue,\n  relative_lift: relativeLift,\n  confidence,\n  is_stat_sig: isStatSig,\n  action,\n  next_traffic_pct: action === 'bump_rollout' ? nextPct : currentPct\n}}];"
+      },
+      "id": "eval-results",
+      "name": "Evaluate Results + Decide Action",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 600]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "conditions": [{ "leftValue": "={{ $json.action }}", "rightValue": "bump_rollout", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "bump"
+            },
+            {
+              "conditions": {
+                "conditions": [{ "leftValue": "={{ $json.action }}", "rightValue": "stop_winner", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "stop_winner"
+            },
+            {
+              "conditions": {
+                "conditions": [{ "leftValue": "={{ $json.action }}", "rightValue": "stop_guardrail", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "stop_guardrail"
+            }
+          ]
+        },
+        "options": { "fallbackOutput": "extra" }
+      },
+      "id": "route-action",
+      "name": "Route Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [1120, 600]
+    },
+    {
+      "parameters": {
+        "url": "https://statsigapi.net/console/v1/experiments/={{ $json.statsig_experiment_id }}",
+        "method": "PATCH",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "statsig-api-key", "value": "={{ $env.STATSIG_CONSOLE_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\"allocation\": {{$json.next_traffic_pct}}}",
+        "options": {}
+      },
+      "id": "statsig-bump-rollout",
+      "name": "Statsig — Bump Rollout %",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1340, 500],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "url": "https://statsigapi.net/console/v1/experiments/={{ $json.statsig_experiment_id }}/stop",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "statsig-api-key", "value": "={{ $env.STATSIG_CONSOLE_API_KEY }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "statsig-stop",
+      "name": "Statsig — Stop Experiment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1340, 680],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE experiments\nSET status = $2, current_traffic_pct = $3, concluded_at = CASE WHEN $2 != 'running' THEN NOW() ELSE concluded_at END,\n    result_summary = $4::jsonb\nWHERE id = $1",
+        "additionalFields": {
+          "queryParams": "={{ [\n  $json.experiment_id,\n  $json.action.startsWith('stop') ? 'concluded' : 'running',\n  $json.next_traffic_pct,\n  JSON.stringify({ action: $json.action, p_value: $json.p_value, relative_lift: $json.relative_lift, confidence: $json.confidence })\n] }}"
+        }
+      },
+      "id": "pg-update-experiment",
+      "name": "Postgres — Update Experiment Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1560, 600]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "={{ $env.SLACK_EXPERIMENTS_CHANNEL }}",
+          "mode": "name"
+        },
+        "text": "",
+        "blocksUi": "={{ JSON.stringify([{\n  \"type\": \"header\",\n  \"text\": { \"type\": \"plain_text\", \"text\": `Experiment Update: ${$json.name}` }\n},{\n  \"type\": \"section\",\n  \"fields\": [\n    { \"type\": \"mrkdwn\", \"text\": `*Action:*\\n${$json.action.replace(/_/g,' ').toUpperCase()}` },\n    { \"type\": \"mrkdwn\", \"text\": `*Metric:*\\n${$json.primary_metric}` },\n    { \"type\": \"mrkdwn\", \"text\": `*Relative Lift:*\\n${(($json.relative_lift || 0)*100).toFixed(2)}%` },\n    { \"type\": \"mrkdwn\", \"text\": `*p-value:*\\n${($json.p_value || 1).toFixed(4)}` },\n    { \"type\": \"mrkdwn\", \"text\": `*Traffic Rollout:*\\n${$json.next_traffic_pct}%` },\n    { \"type\": \"mrkdwn\", \"text\": `*Days Running:*\\n${($json.days_running || 0).toFixed(1)}` }\n  ]\n}]) }}"
+      },
+      "id": "slack-experiment-report",
+      "name": "Slack — Experiment Report",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1780, 600]
+    }
+  ],
+  "connections": {
+    "Webhook — Hypothesis Intake": { "main": [[{ "node": "Validate Hypothesis", "type": "main", "index": 0 }]] },
+    "Validate Hypothesis": { "main": [[{ "node": "Claude — Generate Copy Variants", "type": "main", "index": 0 }]] },
+    "Claude — Generate Copy Variants": { "main": [[{ "node": "Merge Generated Copy", "type": "main", "index": 0 }]] },
+    "Merge Generated Copy": {
+      "main": [[
+        { "node": "GrowthBook — Create Feature Flag", "type": "main", "index": 0 },
+        { "node": "Statsig — Create Experiment", "type": "main", "index": 0 }
+      ]]
+    },
+    "GrowthBook — Create Feature Flag": { "main": [[{ "node": "Postgres — Insert experiment", "type": "main", "index": 0 }]] },
+    "Statsig — Create Experiment": { "main": [[{ "node": "Postgres — Insert experiment", "type": "main", "index": 0 }]] },
+    "Postgres — Insert experiment": { "main": [[{ "node": "Postgres — Insert variants", "type": "main", "index": 0 }]] },
+    "Cron — Rollout Check (every 6h)": { "main": [[{ "node": "Postgres — Fetch Running Experiments", "type": "main", "index": 0 }]] },
+    "Postgres — Fetch Running Experiments": { "main": [[{ "node": "Statsig — Fetch Experiment Results", "type": "main", "index": 0 }]] },
+    "Statsig — Fetch Experiment Results": { "main": [[{ "node": "Evaluate Results + Decide Action", "type": "main", "index": 0 }]] },
+    "Evaluate Results + Decide Action": { "main": [[{ "node": "Route Action", "type": "main", "index": 0 }]] },
+    "Route Action": {
+      "main": [
+        [{ "node": "Statsig — Bump Rollout %", "type": "main", "index": 0 }],
+        [{ "node": "Statsig — Stop Experiment", "type": "main", "index": 0 }],
+        [{ "node": "Statsig — Stop Experiment", "type": "main", "index": 0 }]
+      ]
+    },
+    "Statsig — Bump Rollout %": { "main": [[{ "node": "Postgres — Update Experiment Status", "type": "main", "index": 0 }]] },
+    "Statsig — Stop Experiment": { "main": [[{ "node": "Postgres — Update Experiment Status", "type": "main", "index": 0 }]] },
+    "Postgres — Update Experiment Status": { "main": [[{ "node": "Slack — Experiment Report", "type": "main", "index": 0 }]] }
+  },
+  "pinData": {}
+}

@@ -1,0 +1,289 @@
+{
+  "name": "Retargeting — 1. Dynamic Catalog Sync (Shopify → Meta + Google + Яндекс.Маркет)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule — Hourly Sync",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://{{ $env.SHOPIFY_STORE_DOMAIN }}/admin/api/2024-04/products.json",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $env.SHOPIFY_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "limit", "value": "250" },
+            { "name": "status", "value": "active" },
+            { "name": "fields", "value": "id,title,body_html,vendor,product_type,handle,variants,images,tags,updated_at" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fetch-shopify-products",
+      "name": "Fetch Shopify Products (page 1)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Shopify products → unified catalog format\n// Used by all three feed destinations\nconst products = $input.first().json.products || [];\n\nreturn products.flatMap(product => {\n  return product.variants.map(variant => {\n    const image = product.images.find(img => img.id === variant.image_id) || product.images[0];\n    const price = parseFloat(variant.price);\n    const comparePrice = parseFloat(variant.compare_at_price || 0);\n    const available = variant.inventory_quantity > 0;\n\n    return {\n      json: {\n        // Unified fields\n        id: `shopify_${product.id}_${variant.id}`,\n        product_id: String(product.id),\n        variant_id: String(variant.id),\n        title: `${product.title}${variant.title !== 'Default Title' ? ' - ' + variant.title : ''}`,\n        description: product.body_html?.replace(/<[^>]+>/g, ' ').trim() || '',\n        brand: product.vendor || '',\n        category: product.product_type || 'General',\n        handle: product.handle,\n        sku: variant.sku || String(variant.id),\n        price_usd: price,\n        sale_price_usd: comparePrice > price ? price : null,\n        original_price_usd: comparePrice > price ? comparePrice : price,\n        currency: 'USD',\n        availability: available ? 'in stock' : 'out of stock',\n        inventory_qty: variant.inventory_quantity || 0,\n        image_url: image?.src || '',\n        product_url: `https://${process.env.SHOPIFY_STORE_DOMAIN}/products/${product.handle}?variant=${variant.id}`,\n        tags: product.tags || '',\n        updated_at: product.updated_at,\n        // Catalog-specific IDs\n        gtin: variant.barcode || null,\n        mpn: variant.sku || null,\n        condition: 'new',\n        // Weight for shipping\n        weight_kg: variant.weight ? (variant.weight_unit === 'kg' ? variant.weight : variant.weight * 0.453592) : null\n      }\n    };\n  });\n});\n"
+      },
+      "id": "normalize-products",
+      "name": "Normalize Products → Unified Format",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO catalog_products (shopify_product_id, shopify_variant_id, sku, title, description, brand, category, price_usd, sale_price_usd, availability, inventory_qty, image_url, product_url, gtin, updated_at)\nVALUES ('{{ $json.product_id }}', '{{ $json.variant_id }}', '{{ $json.sku }}', '{{ $json.title }}', '{{ $json.description }}', '{{ $json.brand }}', '{{ $json.category }}', {{ $json.price_usd }}, {{ $json.sale_price_usd || 'NULL' }}, '{{ $json.availability }}', {{ $json.inventory_qty }}, '{{ $json.image_url }}', '{{ $json.product_url }}', {{ $json.gtin ? \"'\" + $json.gtin + \"'\" : 'NULL' }}, '{{ $json.updated_at }}')\nON CONFLICT (shopify_variant_id) DO UPDATE SET\n  title = EXCLUDED.title, description = EXCLUDED.description,\n  price_usd = EXCLUDED.price_usd, sale_price_usd = EXCLUDED.sale_price_usd,\n  availability = EXCLUDED.availability, inventory_qty = EXCLUDED.inventory_qty,\n  image_url = EXCLUDED.image_url, updated_at = EXCLUDED.updated_at,\n  synced_at = NOW()",
+        "options": {}
+      },
+      "id": "upsert-postgres",
+      "name": "Upsert catalog_products (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 180],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Meta Batch Products API payload\n// Meta Product Catalog Batch API v19.0\n// Docs: https://developers.facebook.com/docs/marketing-api/catalog/reference\nconst items = $input.all().map(item => {\n  const p = item.json;\n  return {\n    method: 'UPDATE',\n    retailer_id: p.id,\n    data: {\n      availability: p.availability,\n      brand: p.brand,\n      category: p.category,\n      condition: p.condition,\n      currency: 'USD',\n      description: p.description.substring(0, 5000),\n      image_url: p.image_url,\n      name: p.title.substring(0, 200),\n      price: Math.round(p.price_usd * 100), // Meta uses cents\n      retailer_id: p.id,\n      url: p.product_url,\n      ...(p.sale_price_usd ? { sale_price: Math.round(p.sale_price_usd * 100) } : {}),\n      ...(p.gtin ? { gtin: p.gtin } : {}),\n      ...(p.mpn ? { mpn: p.mpn } : {})\n    }\n  };\n});\n\n// Meta batch limit is 5000 items per request\nconst batches = [];\nfor (let i = 0; i < items.length; i += 500) {\n  batches.push({ json: { requests: items.slice(i, i + 500) } });\n}\nreturn batches;\n"
+      },
+      "id": "build-meta-batch",
+      "name": "Build Meta Batch Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $env.META_CATALOG_ID }}/items_batch",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "requests", "value": "={{ JSON.stringify($json.requests) }}" },
+            { "name": "access_token", "value": "={{ $env.META_ACCESS_TOKEN }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "push-meta-catalog",
+      "name": "Push to Meta Product Catalog (v19.0)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Google Merchant Center Content API payload\n// API: https://developers.google.com/shopping-content/reference/rest/v2.1/products/insert\nconst p = $input.first().json;\n\nreturn [{\n  json: {\n    offerId: p.id,\n    title: p.title.substring(0, 150),\n    description: p.description.substring(0, 5000),\n    link: p.product_url,\n    imageLink: p.image_url,\n    contentLanguage: 'en',\n    targetCountry: 'US',\n    channel: 'online',\n    availability: p.availability,\n    condition: p.condition,\n    brand: p.brand,\n    ...(p.gtin ? { gtin: p.gtin } : { mpn: p.mpn || p.sku, identifierExists: false }),\n    productTypes: [p.category],\n    price: {\n      value: String(p.price_usd),\n      currency: 'USD'\n    },\n    ...(p.sale_price_usd ? {\n      salePrice: { value: String(p.sale_price_usd), currency: 'USD' }\n    } : {}),\n    customLabel0: p.tags?.split(',')[0]?.trim() || '',\n    shipping: [{\n      country: 'US',\n      service: 'Standard',\n      price: { value: '0', currency: 'USD' }\n    }]\n  }\n}];\n"
+      },
+      "id": "build-google-product",
+      "name": "Build Google Merchant Product",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://shoppingcontent.googleapis.com/content/v2.1/{{ $env.GOOGLE_MERCHANT_ID }}/products",
+        "authentication": "oAuth2Api",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "push-google-merchant",
+      "name": "Push to Google Merchant Center (Content API v2.1)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 420],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "google-oauth2-creds",
+          "name": "Google OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT json_agg(row_to_json(p)) AS products FROM catalog_products p WHERE availability = 'in stock' AND updated_at > NOW() - INTERVAL '2 hours'",
+        "options": {}
+      },
+      "id": "fetch-for-yml",
+      "name": "Fetch Products for YML (in-stock, recent)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 540],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "command": "=cd /data && deno run --allow-net --allow-env --allow-read ai-scripts/yml-builder.ts --input='{{ JSON.stringify($json.products) }}' --output=/tmp/yandex-market.yml && echo 'YML_GENERATED'"
+      },
+      "id": "generate-yml",
+      "name": "Generate Яндекс.Маркет YML",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [1120, 540]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.partner.market.yandex.ru/v2/campaigns/{{ $env.YANDEX_MARKET_PARTNER_ID }}/feeds",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=OAuth oauth_token={{ $env.YANDEX_MARKET_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/xml" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "raw",
+        "rawBody": "={{ $binary.data }}",
+        "options": {}
+      },
+      "id": "upload-yml-yandex",
+      "name": "Upload YML to Яндекс.Маркет Partner API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 540]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (event_type, entity_type, payload, created_at)\nVALUES ('catalog_sync', 'workflow', jsonb_build_object('meta_batches', 1, 'google_products', 1, 'yml_generated', true, 'synced_at', NOW()), NOW())",
+        "options": {}
+      },
+      "id": "log-audit",
+      "name": "Log Sync to audit_log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1560, 300],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "check-meta-error",
+              "leftValue": "={{ $json.error }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ]
+        }
+      },
+      "id": "check-meta-result",
+      "name": "Meta API Error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "chat_id", "value": "={{ $env.TELEGRAM_CHAT_ID }}" },
+            { "name": "text", "value": "=[CATALOG_SYNC_ERROR] Meta catalog push failed: {{ JSON.stringify($json.error) }}" }
+          ]
+        }
+      },
+      "id": "alert-meta-error",
+      "name": "Alert Meta Sync Error (Telegram)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 200]
+    }
+  ],
+  "connections": {
+    "Schedule — Hourly Sync": { "main": [[{ "node": "Fetch Shopify Products (page 1)", "type": "main", "index": 0 }]] },
+    "Fetch Shopify Products (page 1)": { "main": [[{ "node": "Normalize Products → Unified Format", "type": "main", "index": 0 }]] },
+    "Normalize Products → Unified Format": {
+      "main": [[
+        { "node": "Upsert catalog_products (Postgres)", "type": "main", "index": 0 },
+        { "node": "Build Meta Batch Payload", "type": "main", "index": 0 },
+        { "node": "Build Google Merchant Product", "type": "main", "index": 0 },
+        { "node": "Fetch Products for YML (in-stock, recent)", "type": "main", "index": 0 }
+      ]]
+    },
+    "Build Meta Batch Payload": { "main": [[{ "node": "Push to Meta Product Catalog (v19.0)", "type": "main", "index": 0 }]] },
+    "Push to Meta Product Catalog (v19.0)": { "main": [[{ "node": "Meta API Error?", "type": "main", "index": 0 }]] },
+    "Meta API Error?": {
+      "main": [
+        [{ "node": "Alert Meta Sync Error (Telegram)", "type": "main", "index": 0 }],
+        [{ "node": "Log Sync to audit_log", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Google Merchant Product": { "main": [[{ "node": "Push to Google Merchant Center (Content API v2.1)", "type": "main", "index": 0 }]] },
+    "Fetch Products for YML (in-stock, recent)": { "main": [[{ "node": "Generate Яндекс.Маркет YML", "type": "main", "index": 0 }]] },
+    "Generate Яндекс.Маркет YML": { "main": [[{ "node": "Upload YML to Яндекс.Маркет Partner API", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["retargeting", "catalog", "meta", "google", "yandex"],
+  "triggerCount": 0,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "retargeting-wf1-v1"
+}

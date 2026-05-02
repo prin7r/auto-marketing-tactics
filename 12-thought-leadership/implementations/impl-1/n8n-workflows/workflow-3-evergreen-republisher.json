@@ -1,0 +1,146 @@
+{
+  "name": "TL: Evergreen Republisher — Top Posts Re-share + Cross-post",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "cronExpression", "expression": "0 9 * * 1" }] }
+      },
+      "id": "node-weekly-cron",
+      "name": "Weekly Cron — Monday 09:00 MSK",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 300],
+      "notes": "Runs every Monday at 09:00 Moscow time. Scans for evergreen content to resurface."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  cp.id,\n  cp.external_id,\n  cp.title,\n  cp.slug,\n  cp.ghost_url AS url,\n  cp.market,\n  cp.word_count,\n  cp.tags,\n  cp.engagement_score,\n  cp.published_at,\n  COUNT(d.id) AS distribution_count,\n  MAX(d.published_at) AS last_distributed_at\nFROM content_pieces cp\nLEFT JOIN distributions d ON d.content_piece_id = cp.id\nWHERE\n  cp.status = 'published'\n  AND cp.is_evergreen = TRUE\n  AND cp.published_at < NOW() - INTERVAL '30 days'\n  AND (\n    -- Never reshared, OR last reshare was 90+ days ago\n    MAX(d.published_at) IS NULL\n    OR MAX(d.published_at) < NOW() - INTERVAL '90 days'\n  )\nGROUP BY cp.id, cp.external_id, cp.title, cp.slug, cp.ghost_url, cp.market, cp.word_count, cp.tags, cp.engagement_score, cp.published_at\nORDER BY cp.engagement_score DESC NULLS LAST\nLIMIT 3"
+      },
+      "id": "node-fetch-evergreen",
+      "name": "Postgres — Fetch Top Evergreen Posts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [420, 300],
+      "credentials": { "postgres": { "id": "postgres-tl", "name": "TL Postgres" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [{ "leftValue": "={{ $json.id }}", "rightValue": "", "operator": { "type": "string", "operation": "notEmpty" } }]
+        }
+      },
+      "id": "node-has-evergreen",
+      "name": "Any Evergreen Posts Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Alert admin: no evergreen posts to resurface this week\nconst botToken = $env.TELEGRAM_BOT_TOKEN;\nconst alertChatId = $env.TELEGRAM_ALERT_CHAT_ID;\n\nif (botToken && alertChatId) {\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ chat_id: alertChatId, text: '📭 Evergreen republisher: нет постов для повторной публикации на этой неделе. Проверь флаг is_evergreen в базе или дождись 90 дней после последней публикации.' })\n  });\n}\nreturn [];"
+      },
+      "id": "node-no-evergreen",
+      "name": "Alert — No Posts to Resurface",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 440]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "node-split-posts",
+      "name": "Process One Post at a Time",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [860, 300],
+      "notes": "Process each evergreen post individually to avoid rate-limiting Ayrshare/Typefully"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Claude Haiku 4.5: generate a fresh angle / updated intro for the evergreen post\n// Haiku is sufficient here — short rewrite task, high volume, cost matters\nconst item = $input.first().json;\nconst anthropicKey = $env.ANTHROPIC_API_KEY;\n\nconst isRu = item.market === 'ru';\nconst langNote = isRu ? 'Write in Russian.' : 'Write in English.';\nconst originalTitle = item.title || 'Untitled';\nconst url = item.url || '';\n\n// Determine how many times this has been shared to vary the angle\nconst shareCount = parseInt(item.distribution_count || 0);\nconst angles = [\n  'Frame as a recent lesson learned',\n  'Frame as a contrarian opinion',\n  'Frame as a practical checklist',\n  'Frame as a \"what I wish I knew\" retrospective',\n  'Frame as a data-backed insight',\n  'Frame around a common mistake'\n];\nconst angle = angles[shareCount % angles.length];\n\nconst prompt = `Write a short social media intro (2-4 sentences) for re-sharing an evergreen article.\n\n${langNote}\nAngle to use: \"${angle}\"\n\nOriginal article title: \"${originalTitle}\"\nArticle URL: ${url}\n\nRules:\n- Start with the angle, not the title\n- Make it feel fresh, not like a repost\n- Include the URL at the end\n- For Twitter/X: max 240 chars (return as 'twitter_intro')\n- For LinkedIn/Telegram: max 400 chars, more context (return as 'long_intro')\n\nReturn JSON: {\"twitter_intro\": \"...\", \"long_intro\": \"...\", \"angle_used\": \"${angle}\"}`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: { 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },\n  body: JSON.stringify({ model: 'claude-haiku-4-5', messages: [{ role: 'user', content: prompt }] })\n});\n\nconst raw = JSON.parse(resp.body).content?.[0]?.text || '{}';\nlet freshIntro;\ntry { freshIntro = JSON.parse((raw.match(/\\{[\\s\\S]+\\}/) || ['{}'])[0]); }\ncatch (e) { freshIntro = { twitter_intro: `${originalTitle} ${url}`, long_intro: `${originalTitle}\\n\\n${url}`, angle_used: angle }; }\n\nreturn [{ json: { ...item, freshIntro, isRu } }];"
+      },
+      "id": "node-fresh-angle",
+      "name": "Claude Haiku 4.5 — Fresh Angle",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ayrshare: re-share on Twitter/X (via Typefully) + LinkedIn + Telegram global\nconst item = $input.first().json;\nconst ayrshareKey = $env.AYRSHARE_API_KEY;\nconst typefullyKey = $env.TYPEFULLY_API_KEY;\n\nconst results = {};\n\n// Twitter/X via Typefully — single tweet (not thread for reshare)\nif (typefullyKey && item.freshIntro?.twitter_intro) {\n  const tfResp = await $http.request({\n    method: 'POST',\n    url: 'https://api.typefully.com/v1/drafts/',\n    headers: { 'X-API-KEY': `Bearer ${typefullyKey}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      content: item.freshIntro.twitter_intro,\n      schedule_date: 'next-free-slot'\n    })\n  });\n  results.twitter = JSON.parse(tfResp.body);\n}\n\n// LinkedIn re-share via Ayrshare\nif (ayrshareKey && item.freshIntro?.long_intro) {\n  const liResp = await $http.request({\n    method: 'POST',\n    url: 'https://app.ayrshare.com/api/post',\n    headers: { 'Authorization': `Bearer ${ayrshareKey}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      post: item.freshIntro.long_intro,\n      platforms: ['linkedin'],\n      scheduleDate: new Date(Date.now() + 4 * 3600 * 1000).toISOString()\n    })\n  });\n  results.linkedin = JSON.parse(liResp.body);\n\n  // Telegram global channel\n  const tgResp = await $http.request({\n    method: 'POST',\n    url: 'https://app.ayrshare.com/api/post',\n    headers: { 'Authorization': `Bearer ${ayrshareKey}`, 'content-type': 'application/json' },\n    body: JSON.stringify({\n      post: item.freshIntro.long_intro,\n      platforms: ['telegram'],\n      scheduleDate: new Date(Date.now() + 2 * 3600 * 1000).toISOString()\n    })\n  });\n  results.telegram_global = JSON.parse(tgResp.body);\n}\n\nconsole.log(`[TL_EVERGREEN_DEBUG] Global reshare: ${item.title} | twitter=${!!results.twitter}, li=${!!results.linkedin}`);\nreturn [{ json: { ...item, reshareResults: results } }];"
+      },
+      "id": "node-reshare-global",
+      "name": "Reshare — Global (Typefully + Ayrshare)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// SMMplanner: re-share on VK + Telegram RU channel\nconst item = $input.first().json;\nconst smmKey = $env.SMMPLANNER_API_KEY;\nconst botToken = $env.TELEGRAM_BOT_TOKEN;\nconst ruChannelId = $env.TELEGRAM_CHANNEL_RU_ID;\n\nif (!item.isRu && item.market !== 'both') {\n  return [{ json: { ...item, ruReshareSkipped: true } }];\n}\n\nconst ruText = item.freshIntro?.long_intro || `${item.title}\\n\\n${item.url}`;\n\n// Telegram RU channel (direct Bot API)\nif (botToken && ruChannelId) {\n  await $http.request({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${botToken}/sendMessage`,\n    headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ chat_id: ruChannelId, text: ruText.slice(0, 4096), parse_mode: 'HTML' })\n  });\n}\n\n// VK via SMMplanner\nif (smmKey) {\n  try {\n    const smmResp = await $http.request({\n      method: 'POST',\n      url: 'https://api.smmplanner.com/v2/post',\n      headers: { 'content-type': 'application/json' },\n      body: JSON.stringify({\n        api_key: smmKey,\n        targets: [{ type: 'vk', id: 'auto' }],\n        text: ruText.slice(0, 4096),\n        scheduled_at: Math.floor(Date.now() / 1000) + 3 * 3600\n      })\n    });\n    console.log(`[TL_EVERGREEN_DEBUG] SMMplanner VK scheduled: ${JSON.parse(smmResp.body)?.id}`);\n  } catch (e) {\n    console.warn(`[TL_EVERGREEN_DEBUG] SMMplanner VK failed: ${e.message}`);\n  }\n}\n\nreturn [{ json: { ...item, ruReshareSkipped: false } }];"
+      },
+      "id": "node-reshare-ru",
+      "name": "Reshare — RU (SMMplanner + Telegram)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Mark reshare in distributions table\nINSERT INTO distributions (content_piece_id, platform, status, reshare_count, published_at)\nSELECT id, 'twitter'::distribution_platform, 'published', 1, NOW()\nFROM content_pieces WHERE id = '{{ $json.id }}'\nON CONFLICT DO NOTHING;\n\n-- Update reshare count on content_pieces\nUPDATE content_pieces SET reshare_count = COALESCE(reshare_count, 0) + 1, updated_at = NOW() WHERE id = '{{ $json.id }}';"
+      },
+      "id": "node-db-reshare-log",
+      "name": "Postgres — Log Reshare",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [1520, 300],
+      "credentials": { "postgres": { "id": "postgres-tl", "name": "TL Postgres" } }
+    },
+    {
+      "parameters": {
+        "amount": 30,
+        "unit": "minutes"
+      },
+      "id": "node-rate-limit",
+      "name": "Wait 30min Between Posts",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1520, 480],
+      "notes": "Rate-limit between reshares to avoid platform spam detection. 3 posts × 30min = 1.5h total run time."
+    }
+  ],
+  "connections": {
+    "Weekly Cron — Monday 09:00 MSK": { "main": [[{ "node": "Postgres — Fetch Top Evergreen Posts", "type": "main", "index": 0 }]] },
+    "Postgres — Fetch Top Evergreen Posts": { "main": [[{ "node": "Any Evergreen Posts Found?", "type": "main", "index": 0 }]] },
+    "Any Evergreen Posts Found?": {
+      "main": [
+        [{ "node": "Process One Post at a Time", "type": "main", "index": 0 }],
+        [{ "node": "Alert — No Posts to Resurface", "type": "main", "index": 0 }]
+      ]
+    },
+    "Process One Post at a Time": { "main": [[{ "node": "Claude Haiku 4.5 — Fresh Angle", "type": "main", "index": 0 }]] },
+    "Claude Haiku 4.5 — Fresh Angle": {
+      "main": [[
+        { "node": "Reshare — Global (Typefully + Ayrshare)", "type": "main", "index": 0 },
+        { "node": "Reshare — RU (SMMplanner + Telegram)", "type": "main", "index": 0 }
+      ]]
+    },
+    "Reshare — Global (Typefully + Ayrshare)": { "main": [[{ "node": "Postgres — Log Reshare", "type": "main", "index": 0 }]] },
+    "Reshare — RU (SMMplanner + Telegram)": { "main": [[{ "node": "Postgres — Log Reshare", "type": "main", "index": 0 }]] },
+    "Postgres — Log Reshare": { "main": [[{ "node": "Wait 30min Between Posts", "type": "main", "index": 0 }]] },
+    "Wait 30min Between Posts": { "main": [[{ "node": "Process One Post at a Time", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "meta": {
+    "description": "Weekly Monday 09:00 MSK: fetch top evergreen posts not reshared in 90+ days → Claude Haiku 4.5 fresh angle → Typefully (Twitter) + Ayrshare (LinkedIn/TG) + SMMplanner (VK/RU TG) → Postgres log"
+  },
+  "tags": ["thought-leadership", "evergreen", "republisher", "weekly"]
+}

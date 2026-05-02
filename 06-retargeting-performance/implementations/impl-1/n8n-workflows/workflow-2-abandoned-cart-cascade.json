@@ -1,0 +1,243 @@
+{
+  "name": "Retargeting — 2. Abandoned Cart Cascade (Shopify → Klaviyo → Meta DPA → Яндекс.Директ)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "cart-abandoned",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "shopify-cart-webhook",
+      "name": "Shopify cart.abandoned Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "shopify-cart-abandoned"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate Shopify webhook HMAC signature\n// Docs: https://shopify.dev/docs/apps/webhooks/configuration/https#step-5-verify-the-webhook\nconst crypto = require('crypto');\nconst rawBody = $input.first().json.body || '';\nconst hmacHeader = $input.first().headers['x-shopify-hmac-sha256'];\nconst secret = process.env.SHOPIFY_WEBHOOK_SECRET;\n\nconst computed = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('base64');\nif (computed !== hmacHeader) {\n  throw new Error('Invalid Shopify webhook HMAC signature');\n}\n\nconst cart = JSON.parse(rawBody);\nconst customerEmail = cart.email || cart.customer?.email || null;\nconst items = (cart.line_items || []).map(li => ({\n  product_id: String(li.product_id),\n  variant_id: String(li.variant_id),\n  title: li.title,\n  quantity: li.quantity,\n  price: parseFloat(li.price)\n}));\n\nreturn [{\n  json: {\n    cart_token: cart.token,\n    cart_id: cart.id,\n    customer_email: customerEmail,\n    customer_phone: cart.customer?.phone || null,\n    customer_first_name: cart.customer?.first_name || '',\n    customer_last_name: cart.customer?.last_name || '',\n    cart_total_usd: parseFloat(cart.total_price || 0),\n    cart_currency: cart.currency || 'USD',\n    items,\n    abandoned_at: new Date().toISOString(),\n    shopify_customer_id: String(cart.customer?.id || ''),\n    market: customerEmail?.endsWith('.ru') ? 'ru' : 'global'\n  }\n}];\n"
+      },
+      "id": "validate-parse-cart",
+      "name": "Validate HMAC + Parse Cart",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-email",
+              "leftValue": "={{ $json.customer_email }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ]
+        }
+      },
+      "id": "check-has-email",
+      "name": "Has Customer Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO retargeting_audiences (source, external_id, email_hash, phone_hash, segment, market, payload, created_at)\nVALUES (\n  'shopify_cart_abandon',\n  '{{ $json.cart_token }}',\n  encode(digest(lower(trim('{{ $json.customer_email }}')), 'sha256'), 'hex'),\n  {{ $json.customer_phone ? \"encode(digest('\" + $json.customer_phone + \"', 'sha256'), 'hex')\" : 'NULL' }},\n  'abandoned_cart',\n  '{{ $json.market }}',\n  '{{ JSON.stringify($json) }}'::jsonb,\n  NOW()\n)\nON CONFLICT (source, external_id) DO UPDATE SET\n  payload = EXCLUDED.payload, updated_at = NOW()",
+        "options": {}
+      },
+      "id": "save-audience-postgres",
+      "name": "Save Audience to retargeting_audiences",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 200],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://a.klaviyo.com/api/events/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Klaviyo-API-Key {{ $env.KLAVIYO_PRIVATE_KEY }}" },
+            { "name": "revision", "value": "2024-10-15" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"data\": {\n    \"type\": \"event\",\n    \"attributes\": {\n      \"properties\": {\n        \"$value\": {{ $json.cart_total_usd }},\n        \"ItemNames\": {{ JSON.stringify($json.items.map(i => i.title)) }},\n        \"CheckoutURL\": \"https://{{ $env.SHOPIFY_STORE_DOMAIN }}/cart\",\n        \"Items\": {{ JSON.stringify($json.items) }}\n      },\n      \"time\": \"{{ $json.abandoned_at }}\",\n      \"metric\": {\n        \"data\": {\n          \"type\": \"metric\",\n          \"attributes\": { \"name\": \"Started Checkout\" }\n        }\n      },\n      \"profile\": {\n        \"data\": {\n          \"type\": \"profile\",\n          \"attributes\": {\n            \"email\": \"{{ $json.customer_email }}\",\n            \"first_name\": \"{{ $json.customer_first_name }}\",\n            \"last_name\": \"{{ $json.customer_last_name }}\",\n            \"phone_number\": \"{{ $json.customer_phone || '' }}\"\n          }\n        }\n      }\n    }\n  }\n}",
+        "options": {}
+      },
+      "id": "klaviyo-track-event",
+      "name": "Klaviyo — Track Abandoned Checkout Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fire Meta CAPI server-side event for abandoned checkout\n// Meta Conversions API v19.0\n// Docs: https://developers.facebook.com/docs/marketing-api/conversions-api/using-the-api\nconst crypto = require('crypto');\nconst p = $input.first().json;\n\nconst hashField = (value) => {\n  if (!value) return undefined;\n  return crypto.createHash('sha256').update(value.toLowerCase().trim()).digest('hex');\n};\n\nconst event = {\n  event_name: 'InitiateCheckout',\n  event_time: Math.floor(Date.now() / 1000),\n  event_id: `cart_${p.cart_token}_${Date.now()}`,\n  action_source: 'website',\n  user_data: {\n    em: hashField(p.customer_email),\n    ph: hashField(p.customer_phone?.replace(/[^0-9]/g, '')),\n    fn: hashField(p.customer_first_name),\n    ln: hashField(p.customer_last_name),\n    // client_ip_address and client_user_agent should come from the browser event\n    // passing them here improves event match quality significantly\n  },\n  custom_data: {\n    currency: p.cart_currency,\n    value: p.cart_total_usd,\n    contents: p.items.map(item => ({\n      id: item.variant_id,\n      quantity: item.quantity,\n      item_price: item.price\n    })),\n    content_type: 'product',\n    num_items: p.items.length\n  }\n};\n\n// Remove undefined fields\nObject.keys(event.user_data).forEach(k => {\n  if (event.user_data[k] === undefined) delete event.user_data[k];\n});\n\nreturn [{ json: { data: [event], access_token: process.env.META_ACCESS_TOKEN } }];\n"
+      },
+      "id": "build-meta-capi-event",
+      "name": "Build Meta CAPI InitiateCheckout Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $env.META_PIXEL_ID }}/events",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "fire-meta-capi",
+      "name": "Fire Meta CAPI Event (v19.0)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "check-ru-market",
+              "leftValue": "={{ $json.market }}",
+              "rightValue": "ru",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "check-ru-market",
+      "name": "RU Market? (Яндекс branch)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Upload hashed email to Яндекс.Аудитории for Директ ретаргетинг\n// API: https://audience.yandex.ru/help/audience/api.html\nconst crypto = require('crypto');\nconst p = $input.first().json;\n\nconst emailHash = crypto.createHash('sha256')\n  .update(p.customer_email.toLowerCase().trim())\n  .digest('hex');\n\n// Яндекс.Аудитории accepts SHA-256 hashed email in crm_data segment upload\nreturn [{\n  json: {\n    audience_segment_data: {\n      name: `Abandoned Cart - ${new Date().toISOString().split('T')[0]}`,\n      hashed_email: emailHash,\n      // Phone hash if available\n      ...(p.customer_phone ? {\n        hashed_phone: crypto.createHash('sha256')\n          .update(p.customer_phone.replace(/[^0-9]/g, ''))\n          .digest('hex')\n      } : {})\n    },\n    token: process.env.YANDEX_AUDIENCES_TOKEN\n  }\n}];\n"
+      },
+      "id": "build-yandex-audience",
+      "name": "Build Яндекс.Аудитории Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api-audience.yandex.ru/v1/management/segments/upload_crm_data",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=OAuth {{ $env.YANDEX_AUDIENCES_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"segment\": {\n    \"name\": \"Abandoned Cart {{ new Date().toISOString().split('T')[0] }}\",\n    \"hashed_type\": \"sha256_with_salt\",\n    \"content_type\": \"CRM\"\n  }\n}",
+        "options": {}
+      },
+      "id": "create-yandex-segment",
+      "name": "Create/Update Яндекс.Аудитории Segment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.direct.yandex.com/json/v5/retargetinglists",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.YANDEX_DIRECT_TOKEN }}" },
+            { "name": "Client-Login", "value": "={{ $env.YANDEX_DIRECT_CLIENT_LOGIN }}" },
+            { "name": "Content-Type", "value": "application/json; charset=utf-8" },
+            { "name": "Accept-Language", "value": "ru" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"method\": \"add\",\n  \"params\": {\n    \"RetargetingLists\": [{\n      \"Name\": \"Abandoned Cart - Email - {{ new Date().toISOString().split('T')[0] }}\",\n      \"Rules\": [{\n        \"Goals\": [{ \"Id\": {{ $env.YANDEX_METRICA_COUNTER_ID }}, \"MembershipLifeSpan\": 30 }],\n        \"Operator\": \"OR\"\n      }]\n    }]\n  }\n}",
+        "options": {}
+      },
+      "id": "update-yandex-retargeting-list",
+      "name": "Update Яндекс.Директ Ретаргетинговый список",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (event_type, entity_type, entity_id, payload, created_at)\nVALUES ('cart_cascade_fired', 'cart', '{{ $json.cart_token }}',\n  jsonb_build_object('email', '{{ $json.customer_email }}', 'total', {{ $json.cart_total_usd }}, 'market', '{{ $json.market }}', 'items_count', {{ $json.items.length }}),\n  NOW())",
+        "options": {}
+      },
+      "id": "log-cascade-audit",
+      "name": "Log Cart Cascade to audit_log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1340, 300],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Shopify cart.abandoned Webhook": { "main": [[{ "node": "Validate HMAC + Parse Cart", "type": "main", "index": 0 }]] },
+    "Validate HMAC + Parse Cart": { "main": [[{ "node": "Has Customer Email?", "type": "main", "index": 0 }]] },
+    "Has Customer Email?": {
+      "main": [
+        [
+          { "node": "Save Audience to retargeting_audiences", "type": "main", "index": 0 },
+          { "node": "Build Meta CAPI InitiateCheckout Event", "type": "main", "index": 0 },
+          { "node": "Klaviyo — Track Abandoned Checkout Event", "type": "main", "index": 0 },
+          { "node": "RU Market? (Яндекс branch)", "type": "main", "index": 0 }
+        ],
+        []
+      ]
+    },
+    "Build Meta CAPI InitiateCheckout Event": { "main": [[{ "node": "Fire Meta CAPI Event (v19.0)", "type": "main", "index": 0 }]] },
+    "Fire Meta CAPI Event (v19.0)": { "main": [[{ "node": "Log Cart Cascade to audit_log", "type": "main", "index": 0 }]] },
+    "RU Market? (Яндекс branch)": {
+      "main": [
+        [{ "node": "Build Яндекс.Аудитории Payload", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Build Яндекс.Аудитории Payload": { "main": [[{ "node": "Create/Update Яндекс.Аудитории Segment", "type": "main", "index": 0 }]] },
+    "Create/Update Яндекс.Аудитории Segment": { "main": [[{ "node": "Update Яндекс.Директ Ретаргетинговый список", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": ["retargeting", "abandoned-cart", "meta", "klaviyo", "yandex-direct"],
+  "triggerCount": 0,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "retargeting-wf2-v1"
+}

@@ -1,0 +1,283 @@
+{
+  "name": "SEO — 1. Weekly Tech Audit (Screaming Frog → Issues → Linear/Jira)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [1],
+              "triggerAtHour": 5,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-weekly",
+      "name": "Schedule — Monday 05:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "command": "docker run --rm -v sf_output:/output -e SF_LICENSE_KEY=$SF_LICENSE_KEY nicholasmckinney/screamingfrog-cli:latest --crawl {{ $env.TARGET_DOMAIN }} --headless --output-folder /output --export-tabs \"Response Codes,Page Titles,Meta Description,H1,Canonical,Structured Data,Images\" --overwrite && echo CRAWL_DONE"
+      },
+      "id": "run-screaming-frog",
+      "name": "Run Screaming Frog CLI",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [460, 300],
+      "notes": "Runs SF CLI headless; outputs CSVs to /tmp/sf-output volume"
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "filePath": "/tmp/sf-output/response_codes.csv"
+      },
+      "id": "read-response-codes",
+      "name": "Read response_codes.csv",
+      "type": "n8n-nodes-base.readBinaryFile",
+      "typeVersion": 1,
+      "position": [680, 200]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "filePath": "/tmp/sf-output/page_titles.csv"
+      },
+      "id": "read-page-titles",
+      "name": "Read page_titles.csv",
+      "type": "n8n-nodes-base.readBinaryFile",
+      "typeVersion": 1,
+      "position": [680, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse response_codes.csv and page_titles.csv\nconst responseCodesRaw = $('Read response_codes.csv').first().binary?.data;\nconst pageTitlesRaw = $('Read page_titles.csv').first().binary?.data;\n\nfunction parseCsv(b64) {\n  const text = Buffer.from(b64, 'base64').toString('utf-8');\n  const lines = text.trim().split('\\n');\n  const headers = lines[0].split(',').map(h => h.trim().replace(/^\"|\"$/g, ''));\n  return lines.slice(1).map(line => {\n    const vals = line.split(',').map(v => v.trim().replace(/^\"|\"$/g, ''));\n    return Object.fromEntries(headers.map((h, i) => [h, vals[i] || '']));\n  });\n}\n\nconst responseCodes = parseCsv(responseCodesRaw);\nconst pageTitles = parseCsv(pageTitlesRaw);\n\n// Classify issues\nconst issues = [];\n\nfor (const row of responseCodes) {\n  const code = parseInt(row['Status Code'] || row['statusCode'] || '200');\n  if (code >= 400) {\n    issues.push({\n      url: row['Address'] || row['URL'],\n      issue_type: code >= 500 ? '5xx_server_error' : '4xx_not_found',\n      status_code: code,\n      severity: code >= 500 ? 'critical' : 'high',\n      raw: row\n    });\n  } else if (code >= 300) {\n    issues.push({\n      url: row['Address'] || row['URL'],\n      issue_type: 'redirect',\n      status_code: code,\n      severity: 'medium',\n      raw: row\n    });\n  }\n}\n\n// Missing titles\nfor (const row of pageTitles) {\n  const title = row['Title 1'] || row['Title'] || '';\n  if (!title || title.length < 10) {\n    issues.push({\n      url: row['Address'] || row['URL'],\n      issue_type: 'missing_title',\n      status_code: null,\n      severity: 'medium',\n      raw: row\n    });\n  } else if (title.length > 70) {\n    issues.push({\n      url: row['Address'] || row['URL'],\n      issue_type: 'title_too_long',\n      status_code: null,\n      severity: 'low',\n      raw: row\n    });\n  }\n}\n\nreturn issues.map(i => ({ json: i }));"
+      },
+      "id": "parse-classify-issues",
+      "name": "Parse & Classify Issues (JS)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-issues",
+              "leftValue": "={{ $json.url }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-has-issues",
+      "name": "Any Issues Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT url FROM audit_issues WHERE created_at > NOW() - INTERVAL '8 days' AND issue_type = '{{ $json.issue_type }}'",
+        "options": {}
+      },
+      "id": "check-dedup",
+      "name": "Check Dedup (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1340, 200],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Filter out URLs already reported last week\nconst existing = $('Check Dedup (Postgres)').all().map(r => r.json.url);\nconst existingSet = new Set(existing);\nconst current = $('Any Issues Found?').first().json;\nif (existingSet.has(current.url)) return [];\nreturn [{ json: current }];"
+      },
+      "id": "filter-new-issues",
+      "name": "Filter New Issues Only",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 200]
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-6",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "Classify this SEO issue and write a concise Linear/Jira ticket title + 2-sentence description.\n\nIssue data:\nURL: {{ $json.url }}\nIssue Type: {{ $json.issue_type }}\nStatus Code: {{ $json.status_code }}\n\nRespond as JSON: { \"title\": \"...\", \"description\": \"...\", \"priority\": \"urgent|high|medium|low\", \"label\": \"seo-tech\" }"
+            }
+          ]
+        }
+      },
+      "id": "claude-classify",
+      "name": "Claude Sonnet 4.6 — Classify & Write Ticket",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.2,
+      "position": [1780, 200],
+      "credentials": {
+        "anthropicApi": { "id": "anthropic-creds", "name": "Anthropic API" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.text || $json.content || '';\ntry {\n  const j = JSON.parse(raw.replace(/^```json\\n?|```$/g, ''));\n  return [{ json: { ...j, url: $('Filter New Issues Only').first().json.url, issue_type: $('Filter New Issues Only').first().json.issue_type, severity: $('Filter New Issues Only').first().json.severity } }];\n} catch (e) {\n  return [{ json: { title: 'SEO Issue: ' + $('Filter New Issues Only').first().json.url, description: raw, priority: 'medium', label: 'seo-tech', url: $('Filter New Issues Only').first().json.url, issue_type: $('Filter New Issues Only').first().json.issue_type, severity: $('Filter New Issues Only').first().json.severity } }];\n}"
+      },
+      "id": "parse-ticket-json",
+      "name": "Parse Ticket JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2000, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_issues (url, issue_type, severity, status_code, ticket_title, created_at) VALUES ('{{ $json.url }}', '{{ $json.issue_type }}', '{{ $json.severity }}', {{ $json.status_code || 'NULL' }}, '{{ $json.title }}', NOW()) ON CONFLICT (url, issue_type) DO UPDATE SET updated_at = NOW(), severity = EXCLUDED.severity",
+        "options": {}
+      },
+      "id": "insert-audit-issue",
+      "name": "Insert audit_issue (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2220, 200],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "issue",
+        "operation": "create",
+        "teamId": "={{ $env.LINEAR_TEAM_ID }}",
+        "title": "={{ $json.title }}",
+        "description": "={{ $json.description }}\n\nAffected URL: {{ $json.url }}\nIssue Type: {{ $json.issue_type }}",
+        "priority": "={{ $json.priority === 'urgent' ? 1 : $json.priority === 'high' ? 2 : $json.priority === 'medium' ? 3 : 4 }}",
+        "labelIds": []
+      },
+      "id": "create-linear-issue",
+      "name": "Create Linear Issue",
+      "type": "n8n-nodes-base.linear",
+      "typeVersion": 1,
+      "position": [2440, 160],
+      "credentials": {
+        "linearApi": { "id": "linear-creds", "name": "Linear API" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Aggregate all issues into a weekly summary message\nconst allIssues = $('parse-classify-issues').all().map(i => i.json);\nconst critical = allIssues.filter(i => i.severity === 'critical').length;\nconst high = allIssues.filter(i => i.severity === 'high').length;\nconst medium = allIssues.filter(i => i.severity === 'medium').length;\nconst low = allIssues.filter(i => i.severity === 'low').length;\n\nreturn [{ json: {\n  summary: `*Weekly SEO Tech Audit — {{ new Date().toISOString().split('T')[0] }}*\\n\\n` +\n    `Crawled: {{ $env.TARGET_DOMAIN }}\\n` +\n    `Total issues: ${allIssues.length}\\n` +\n    `:red_circle: Critical: ${critical}\\n` +\n    `:large_orange_circle: High: ${high}\\n` +\n    `:large_yellow_circle: Medium: ${medium}\\n` +\n    `:white_circle: Low: ${low}\\n\\n` +\n    `Tickets created in Linear. Full report in Postgres \\`audit_issues\\` table.`\n} }];"
+      },
+      "id": "build-summary",
+      "name": "Build Weekly Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2440, 400]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "message",
+        "operation": "post",
+        "channel": "={{ $env.SLACK_SEO_TECH_CHANNEL }}",
+        "text": "={{ $json.summary }}",
+        "otherOptions": {}
+      },
+      "id": "slack-weekly-summary",
+      "name": "Slack — Weekly Summary",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [2660, 400],
+      "credentials": {
+        "slackOAuth2Api": { "id": "slack-creds", "name": "Slack OAuth2" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (pipeline, run_at, status, details) VALUES ('tech_audit', NOW(), 'completed', 'Weekly crawl done')",
+        "options": {}
+      },
+      "id": "log-run",
+      "name": "Log Run (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2880, 400],
+      "credentials": {
+        "postgres": { "id": "seo-postgres-creds", "name": "SEO PostgreSQL" }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule — Monday 05:00 UTC": {
+      "main": [[{ "node": "Run Screaming Frog CLI", "type": "main", "index": 0 }]]
+    },
+    "Run Screaming Frog CLI": {
+      "main": [
+        [
+          { "node": "Read response_codes.csv", "type": "main", "index": 0 },
+          { "node": "Read page_titles.csv", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Read response_codes.csv": {
+      "main": [[{ "node": "Parse & Classify Issues (JS)", "type": "main", "index": 0 }]]
+    },
+    "Read page_titles.csv": {
+      "main": [[{ "node": "Parse & Classify Issues (JS)", "type": "main", "index": 1 }]]
+    },
+    "Parse & Classify Issues (JS)": {
+      "main": [[{ "node": "Any Issues Found?", "type": "main", "index": 0 }]]
+    },
+    "Any Issues Found?": {
+      "main": [
+        [{ "node": "Check Dedup (Postgres)", "type": "main", "index": 0 }],
+        [{ "node": "Build Weekly Summary", "type": "main", "index": 0 }]
+      ]
+    },
+    "Check Dedup (Postgres)": {
+      "main": [[{ "node": "Filter New Issues Only", "type": "main", "index": 0 }]]
+    },
+    "Filter New Issues Only": {
+      "main": [[{ "node": "Claude Sonnet 4.6 — Classify & Write Ticket", "type": "main", "index": 0 }]]
+    },
+    "Claude Sonnet 4.6 — Classify & Write Ticket": {
+      "main": [[{ "node": "Parse Ticket JSON", "type": "main", "index": 0 }]]
+    },
+    "Parse Ticket JSON": {
+      "main": [[{ "node": "Insert audit_issue (Postgres)", "type": "main", "index": 0 }]]
+    },
+    "Insert audit_issue (Postgres)": {
+      "main": [[{ "node": "Create Linear Issue", "type": "main", "index": 0 }]]
+    },
+    "Build Weekly Summary": {
+      "main": [[{ "node": "Slack — Weekly Summary", "type": "main", "index": 0 }]]
+    },
+    "Slack — Weekly Summary": {
+      "main": [[{ "node": "Log Run (Postgres)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "errorWorkflow": ""
+  },
+  "staticData": {},
+  "tags": ["seo", "tech-audit", "screaming-frog"],
+  "versionId": "1.0.0",
+  "meta": {
+    "templateId": "seo-impl-1-workflow-1",
+    "instanceId": "local"
+  }
+}

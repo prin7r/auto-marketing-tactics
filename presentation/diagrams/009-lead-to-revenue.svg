@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.4"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#e11d48"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- 6-step horizontal pipeline -->
+  <!-- Step 1: Intent signal -->
+  <rect x="50" y="120" width="130" height="100" rx="10" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <text x="115" y="143" fill="#059669" font-size="11" font-weight="700" text-anchor="middle">STEP 1</text>
+  <text x="115" y="162" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Intent Signal</text>
+  <text x="115" y="178" fill="#059669" font-size="10" font-weight="600" text-anchor="middle">cat07</text>
+  <text x="115" y="194" fill="#64748b" font-size="9" text-anchor="middle">ABM · Cognism</text>
+  <text x="115" y="206" fill="#64748b" font-size="9" text-anchor="middle">Apollo intent</text>
+
+  <!-- Arrow 1→2 -->
+  <line x1="180" y1="170" x2="212" y2="170" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="196" y="163" fill="#64748b" font-size="8.5">enriched lead</text>
+
+  <!-- Step 2: ICP scoring -->
+  <rect x="220" y="120" width="130" height="100" rx="10" fill="#f8fafc" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="285" y="143" fill="#7c3aed" font-size="11" font-weight="700" text-anchor="middle">STEP 2</text>
+  <text x="285" y="162" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">ICP Scoring</text>
+  <text x="285" y="178" fill="#7c3aed" font-size="10" font-weight="600" text-anchor="middle">cat07 / Clearbit</text>
+  <text x="285" y="194" fill="#64748b" font-size="9" text-anchor="middle">firmographic score</text>
+  <text x="285" y="206" fill="#64748b" font-size="9" text-anchor="middle">MQL qualification</text>
+
+  <!-- Arrow 2→3 -->
+  <line x1="350" y1="170" x2="382" y2="170" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="366" y="163" fill="#64748b" font-size="8.5">qualified</text>
+
+  <!-- Step 3: Multi-channel outbound -->
+  <rect x="390" y="120" width="150" height="100" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="465" y="143" fill="#ea580c" font-size="11" font-weight="700" text-anchor="middle">STEP 3</text>
+  <text x="465" y="162" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Multi-channel</text>
+  <text x="465" y="178" fill="#ea580c" font-size="10" font-weight="600" text-anchor="middle">cat09 + cat05</text>
+  <text x="465" y="194" fill="#64748b" font-size="9" text-anchor="middle">Email + LinkedIn</text>
+  <text x="465" y="206" fill="#64748b" font-size="9" text-anchor="middle">Gmail/Yahoo 2024</text>
+
+  <!-- Arrow 3→4 -->
+  <line x1="540" y1="170" x2="572" y2="170" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="556" y="163" fill="#64748b" font-size="8.5">personalized</text>
+
+  <!-- Step 4: Landing personalization -->
+  <rect x="580" y="120" width="130" height="100" rx="10" fill="#eff6ff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="645" y="143" fill="#0891b2" font-size="11" font-weight="700" text-anchor="middle">STEP 4</text>
+  <text x="645" y="162" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Landing</text>
+  <text x="645" y="178" fill="#0891b2" font-size="10" font-weight="600" text-anchor="middle">cat16</text>
+  <text x="645" y="194" fill="#64748b" font-size="9" text-anchor="middle">Statsig / GrowthBook</text>
+  <text x="645" y="206" fill="#64748b" font-size="9" text-anchor="middle">A/B variant per ICP</text>
+
+  <!-- Arrow 4→5 -->
+  <line x1="710" y1="170" x2="742" y2="170" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="726" y="163" fill="#64748b" font-size="8.5">converted</text>
+
+  <!-- Step 5: Conversion -->
+  <rect x="750" y="120" width="130" height="100" rx="10" fill="#f8fafc" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="815" y="143" fill="#0891b2" font-size="11" font-weight="700" text-anchor="middle">STEP 5</text>
+  <text x="815" y="162" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Conversion</text>
+  <text x="815" y="178" fill="#0891b2" font-size="10" font-weight="600" text-anchor="middle">cat06 + cat01</text>
+  <text x="815" y="194" fill="#64748b" font-size="9" text-anchor="middle">programmatic events</text>
+  <text x="815" y="206" fill="#64748b" font-size="9" text-anchor="middle">click / lead capture</text>
+
+  <!-- Arrow 5→6 -->
+  <line x1="880" y1="170" x2="912" y2="170" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="896" y="163" fill="#64748b" font-size="8.5">attributed</text>
+
+  <!-- Step 6: Attribution -->
+  <rect x="920" y="120" width="130" height="100" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="985" y="143" fill="#7c3aed" font-size="11" font-weight="700" text-anchor="middle">STEP 6</text>
+  <text x="985" y="162" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Attribution</text>
+  <text x="985" y="178" fill="#7c3aed" font-size="10" font-weight="600" text-anchor="middle">cat11 Snowflake</text>
+  <text x="985" y="194" fill="#64748b" font-size="9" text-anchor="middle">ROAS / ROMI</text>
+  <text x="985" y="206" fill="#64748b" font-size="9" text-anchor="middle">dbt mart · 05:00 UTC</text>
+
+  <!-- Attribution loop: Step 6 → Step 3 (budget reallocation) -->
+  <path d="M 985 225 Q 985 320 660 355 Q 330 390 220 300 Q 115 220 115 210" fill="none" stroke="#7c3aed" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arr-r)"/>
+  <rect x="560" y="340" width="200" height="30" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.2"/>
+  <text x="660" y="360" fill="#7c3aed" font-size="10" font-weight="700" text-anchor="middle">Budget Reallocation Loop</text>
+
+  <!-- Enrichment tools side panel -->
+  <rect x="50" y="280" width="300" height="130" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="200" y="300" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Enrichment Data Sources</text>
+  <rect x="66" y="312" width="68" height="24" rx="4" fill="#059669" opacity="0.12" stroke="#059669" stroke-width="1"/>
+  <text x="100" y="328" fill="#059669" font-size="10" font-weight="700" text-anchor="middle">Cognism</text>
+  <rect x="144" y="312" width="68" height="24" rx="4" fill="#059669" opacity="0.12" stroke="#059669" stroke-width="1"/>
+  <text x="178" y="328" fill="#059669" font-size="10" font-weight="700" text-anchor="middle">Apollo</text>
+  <rect x="222" y="312" width="68" height="24" rx="4" fill="#059669" opacity="0.12" stroke="#059669" stroke-width="1"/>
+  <text x="256" y="328" fill="#059669" font-size="10" font-weight="700" text-anchor="middle">Clearbit</text>
+  <rect x="300" y="312" width="38" height="24" rx="4" fill="#7c3aed" opacity="0.12" stroke="#7c3aed" stroke-width="1"/>
+  <text x="319" y="328" fill="#7c3aed" font-size="10" font-weight="700" text-anchor="middle">+</text>
+  <text x="200" y="352" fill="#475569" font-size="9" text-anchor="middle">Firmographic · technographic · intent topics</text>
+  <text x="200" y="368" fill="#475569" font-size="9" text-anchor="middle">→ ICP score 0-100 → MQL threshold gate</text>
+  <text x="200" y="384" fill="#475569" font-size="9" text-anchor="middle">→ routed to cat09 email or cat05 LinkedIn</text>
+  <text x="200" y="400" fill="#64748b" font-size="9" text-anchor="middle">All PII hashed at ingestion (HMAC-SHA256)</text>
+
+  <!-- Side panel 2: Attribution details -->
+  <rect x="750" y="280" width="300" height="130" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="900" y="300" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Attribution Architecture</text>
+  <text x="766" y="322" fill="#475569" font-size="9">• cat01 raw events → cat11 Snowflake</text>
+  <text x="766" y="338" fill="#475569" font-size="9">• dbt mart: channel × conversion × time</text>
+  <text x="766" y="354" fill="#475569" font-size="9">• ROAS per channel: spend / attributed revenue</text>
+  <text x="766" y="370" fill="#475569" font-size="9">• ROMI: (revenue - cost) / cost × 100</text>
+  <text x="766" y="386" fill="#475569" font-size="9">• Budget delta → cat03 / cat04 / cat05 / cat06</text>
+  <text x="766" y="402" fill="#64748b" font-size="9">Daily run: 05:00 UTC via BullMQ scheduled job</text>
+
+  <!-- Bottom: key metrics -->
+  <rect x="370" y="460" width="360" height="80" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="550" y="482" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Lead-to-Revenue KPIs</text>
+  <text x="395" y="502" fill="#059669" font-size="10">Intent → MQL:</text>
+  <text x="490" y="502" fill="#475569" font-size="10">conversion rate</text>
+  <text x="550" y="502" fill="#64748b" font-size="9">·</text>
+  <text x="565" y="502" fill="#ea580c" font-size="10">Outbound CTR:</text>
+  <text x="660" y="502" fill="#475569" font-size="10">per channel</text>
+  <text x="395" y="520" fill="#0891b2" font-size="10">Landing CVR:</text>
+  <text x="490" y="520" fill="#475569" font-size="10">A/B vs control</text>
+  <text x="550" y="520" fill="#64748b" font-size="9">·</text>
+  <text x="565" y="520" fill="#7c3aed" font-size="10">ROAS:</text>
+  <text x="610" y="520" fill="#475569" font-size="10">blended + per channel</text>
+  <text x="395" y="538" fill="#d97706" font-size="10">Budget reallocation:</text>
+  <text x="520" y="538" fill="#475569" font-size="10">delta applied each morning</text>
+
+  <!-- Legend -->
+  <g font-size="10" fill="#475569">
+    <circle cx="56" cy="598" r="4" fill="#059669"/><text x="68" y="602">intent/lead</text>
+    <circle cx="156" cy="598" r="4" fill="#7c3aed"/><text x="168" y="602">enrichment</text>
+    <circle cx="256" cy="598" r="4" fill="#ea580c"/><text x="268" y="602">outbound</text>
+    <circle cx="356" cy="598" r="4" fill="#0891b2"/><text x="368" y="602">personal/convert</text>
+    <circle cx="466" cy="598" r="4" fill="#7c3aed"/><text x="478" y="602">attribution</text>
+    <circle cx="576" cy="598" r="4" fill="#e11d48"/><text x="588" y="602">budget loop</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="40" y1="610" x2="1060" y2="610" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="550" y="598" fill="#64748b" font-size="9.5" text-anchor="middle">6-step pipeline · enrichment → outbound → personalize → convert · daily ROAS loop</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: s008 · next: s010 · standalone</text>
+</svg>

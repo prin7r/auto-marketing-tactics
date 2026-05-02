@@ -1,0 +1,213 @@
+version: "3.8"
+
+# Retargeting Performance Pipeline — Dual-Market D2C
+# Services: n8n, postgres, redis, redtrack (self-hosted CPA tracker), clickhouse, grafana
+# Production: run on Hetzner CX31 (4 CPU, 8GB RAM) minimum
+
+services:
+  # ─── n8n Workflow Engine ───────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: retargeting-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=Europe/Moscow
+      - TZ=Europe/Moscow
+      # Anthropic
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # Meta Marketing API
+      - META_ACCESS_TOKEN=${META_ACCESS_TOKEN}
+      - META_PIXEL_ID=${META_PIXEL_ID}
+      - META_AD_ACCOUNT_ID=${META_AD_ACCOUNT_ID}
+      - META_CATALOG_ID=${META_CATALOG_ID}
+      # Google Ads + Merchant
+      - GOOGLE_ADS_DEVELOPER_TOKEN=${GOOGLE_ADS_DEVELOPER_TOKEN}
+      - GOOGLE_ADS_CLIENT_ID=${GOOGLE_ADS_CLIENT_ID}
+      - GOOGLE_ADS_CLIENT_SECRET=${GOOGLE_ADS_CLIENT_SECRET}
+      - GOOGLE_ADS_REFRESH_TOKEN=${GOOGLE_ADS_REFRESH_TOKEN}
+      - GOOGLE_ADS_CUSTOMER_ID=${GOOGLE_ADS_CUSTOMER_ID}
+      - GOOGLE_MERCHANT_ID=${GOOGLE_MERCHANT_ID}
+      # Yandex Direct + Audiences
+      - YANDEX_DIRECT_TOKEN=${YANDEX_DIRECT_TOKEN}
+      - YANDEX_DIRECT_CLIENT_LOGIN=${YANDEX_DIRECT_CLIENT_LOGIN}
+      - YANDEX_AUDIENCES_TOKEN=${YANDEX_AUDIENCES_TOKEN}
+      # Admitad
+      - ADMITAD_CLIENT_ID=${ADMITAD_CLIENT_ID}
+      - ADMITAD_CLIENT_SECRET=${ADMITAD_CLIENT_SECRET}
+      - ADMITAD_ADVERTISER_ID=${ADMITAD_ADVERTISER_ID}
+      # Impact.com
+      - IMPACT_ACCOUNT_SID=${IMPACT_ACCOUNT_SID}
+      - IMPACT_AUTH_TOKEN=${IMPACT_AUTH_TOKEN}
+      - IMPACT_PROGRAM_ID=${IMPACT_PROGRAM_ID}
+      # Klaviyo
+      - KLAVIYO_PRIVATE_KEY=${KLAVIYO_PRIVATE_KEY}
+      - KLAVIYO_LIST_ID_ABANDONED_CART=${KLAVIYO_LIST_ID_ABANDONED_CART}
+      # Shopify
+      - SHOPIFY_STORE_DOMAIN=${SHOPIFY_STORE_DOMAIN}
+      - SHOPIFY_ACCESS_TOKEN=${SHOPIFY_ACCESS_TOKEN}
+      - SHOPIFY_WEBHOOK_SECRET=${SHOPIFY_WEBHOOK_SECRET}
+      # IPQS fraud scoring
+      - IPQS_API_KEY=${IPQS_API_KEY}
+      # ClickCease
+      - CLICKCEASE_API_KEY=${CLICKCEASE_API_KEY}
+      # DB connections
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=retargetdb
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=8123
+      - CLICKHOUSE_DB=retargeting
+      - REDIS_URL=redis://redis:6379
+      # Telegram alerts
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - retargeting-net
+
+  # ─── PostgreSQL — campaign + conversion + fraud data ──────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: retargeting-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-retarget_dev_pass}
+      POSTGRES_DB: retargetdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/002-views.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - retargeting-net
+
+  # ─── Redis — frequency cap counters + job queue ────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: retargeting-redis
+    restart: unless-stopped
+    command: redis-server --save 60 1 --loglevel warning
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - retargeting-net
+
+  # ─── RedTrack-compatible self-hosted tracker (Keitaro OSS) ─────────────────
+  # Self-hosted CPA tracker: receives Admitad + Impact.com postbacks,
+  # assigns click_id, applies fraud rules before forwarding to postgres.
+  # Uses Keitaro-compatible API surface (open-source fork).
+  # TODO: verify Keitaro licensing for self-hosted production use
+  keitaro-tracker:
+    image: ghcr.io/keitaro-tracker/keitaro-oss:latest
+    container_name: retargeting-tracker
+    restart: unless-stopped
+    ports:
+      - "8090:80"
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=retargetdb
+      - DB_USER=postgres
+      - DB_PASS=${POSTGRES_PASSWORD:-retarget_dev_pass}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - APP_SECRET=${TRACKER_APP_SECRET}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - retargeting-net
+
+  # ─── ClickHouse — click/impression event log ───────────────────────────────
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    container_name: retargeting-clickhouse
+    restart: unless-stopped
+    ports:
+      - "8123:8123"   # HTTP interface
+      - "9000:9000"   # native protocol
+    environment:
+      CLICKHOUSE_DB: retargeting
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-retarget_user}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --query='SELECT 1' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - retargeting-net
+
+  # ─── Grafana — ROAS + fraud dashboards ────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.0.0
+    container_name: retargeting-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+      - GF_INSTALL_PLUGINS=grafana-clickhouse-datasource,grafana-postgresql-datasource
+      - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3000}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - clickhouse
+      - postgres
+    networks:
+      - retargeting-net
+
+volumes:
+  n8n_data:
+  postgres_data:
+  redis_data:
+  clickhouse_data:
+  clickhouse_logs:
+  grafana_data:
+
+networks:
+  retargeting-net:
+    driver: bridge

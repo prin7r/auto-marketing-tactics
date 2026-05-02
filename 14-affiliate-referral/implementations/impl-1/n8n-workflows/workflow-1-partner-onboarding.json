@@ -1,0 +1,381 @@
+{
+  "name": "WF-1: Partner Onboarding — Form → Impact/Admitad/PartnerStack + Welcome Email + Tracking Link",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "affiliate/onboarding",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-onboarding",
+      "name": "Webhook: Partner Onboarding Form",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [100, 300],
+      "notes": "Accepts POST from Typeform / custom form / HubSpot form. Body: { first_name, last_name, email, company, website, country, partner_type, utm_source }"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalize incoming partner data\nconst body = $input.first().json.body || $input.first().json;\n\nconst required = ['first_name', 'last_name', 'email'];\nfor (const field of required) {\n  if (!body[field]) throw new Error(`Missing required field: ${field}`);\n}\n\nconst email = body.email.trim().toLowerCase();\nconst emailRegex = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;\nif (!emailRegex.test(email)) throw new Error('Invalid email format');\n\nconst countryCode = (body.country || 'US').toUpperCase();\nconst isRussianMarket = ['RU', 'BY', 'KZ', 'UA', 'UZ', 'AZ', 'AM', 'GE'].includes(countryCode);\n\nreturn [{\n  json: {\n    first_name: body.first_name.trim(),\n    last_name: body.last_name.trim(),\n    email,\n    company: body.company || '',\n    website: body.website || '',\n    country: countryCode,\n    partner_type: body.partner_type || 'affiliate', // affiliate | referral | reseller\n    utm_source: body.utm_source || 'direct',\n    is_russian_market: isRussianMarket,\n    tax_id: body.tax_id || null,           // ИНН for RU, SSN/EIN for US (W-9)\n    payout_currency: isRussianMarket ? 'RUB' : 'USD',\n    raw_body: body\n  }\n}];"
+      },
+      "id": "validate-normalize",
+      "name": "Validate & Normalize Partner Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, email, status FROM partners WHERE email = '{{ $json.email }}' LIMIT 1;"
+      },
+      "id": "check-duplicate",
+      "name": "Check Duplicate Partner (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [540, 300],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $json.length }}", "operation": "equal", "value2": "0" }]
+        }
+      },
+      "id": "if-not-duplicate",
+      "name": "IF: Not a Duplicate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [760, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"error\": \"Partner already registered\", \"status\": \"duplicate\" }"
+      },
+      "id": "respond-duplicate",
+      "name": "Respond: Already Registered",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [760, 500]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO partners (first_name, last_name, email, company, website, country, partner_type, payout_currency, tax_id, utm_source, status, created_at)\nVALUES (\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.first_name }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.last_name }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.email }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.company }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.website }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.country }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.partner_type }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.payout_currency }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.tax_id }}',\n  '{{ $node[\"Validate & Normalize Partner Data\"].json.utm_source }}',\n  'pending_review',\n  NOW()\n)\nRETURNING id, email, first_name, last_name, partner_type, payout_currency, country;"
+      },
+      "id": "insert-partner-db",
+      "name": "Insert Partner → PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [980, 200],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $node[\"Validate & Normalize Partner Data\"].json.is_russian_market }}", "value2": true }]
+        }
+      },
+      "id": "route-by-market",
+      "name": "Route by Market (RU vs Global)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.admitad.com/v3/publishers/{{ $env.ADMITAD_PUBLISHER_ID }}/partners/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Content-Type", "value": "application/json" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "email", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.email }}" },
+            { "name": "name", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.first_name }} {{ $node[\"Validate & Normalize Partner Data\"].json.last_name }}" },
+            { "name": "company", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.company }}" }
+          ]
+        },
+        "options": { "timeout": 15000 }
+      },
+      "id": "create-admitad-partner",
+      "name": "Create Partner in Admitad (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1420, 100],
+      "notes": "TODO: verify exact Admitad API v3 partner creation endpoint. OAuth2 scope: manage_advcampaigns"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.impact.com/Mediapartners/{{ $env.IMPACT_ACCOUNT_SID }}/Campaigns/{{ $env.IMPACT_PROGRAM_ID }}/Partners",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Basic {{ Buffer.from($env.IMPACT_ACCOUNT_SID + ':' + $env.IMPACT_AUTH_TOKEN).toString('base64') }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "partnerEmail", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.email }}" },
+            { "name": "partnerName", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.first_name }} {{ $node[\"Validate & Normalize Partner Data\"].json.last_name }}" },
+            { "name": "campaignId", "value": "={{ $env.IMPACT_PROGRAM_ID }}" },
+            { "name": "partnerStatus", "value": "WaitingForReview" }
+          ]
+        },
+        "options": { "timeout": 15000 }
+      },
+      "id": "create-impact-partner",
+      "name": "Create Partner in Impact.com (Global)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1420, 300],
+      "notes": "TODO: verify endpoint path against Impact API v22+ docs. Basic auth: AccountSid:AuthToken"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.partnerstack.com/api/v2/partnerships",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Basic {{ Buffer.from($env.PARTNERSTACK_PUBLIC_KEY + ':' + $env.PARTNERSTACK_PRIVATE_KEY).toString('base64') }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "email", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.email }}" },
+            { "name": "name", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.first_name }} {{ $node[\"Validate & Normalize Partner Data\"].json.last_name }}" },
+            { "name": "group_key", "value": "=={{ $node[\"Validate & Normalize Partner Data\"].json.partner_type === 'reseller' ? $env.PARTNERSTACK_SAAS_GROUP_KEY : $env.PARTNERSTACK_DEFAULT_GROUP_KEY }}" }
+          ]
+        },
+        "options": { "timeout": 15000 }
+      },
+      "id": "create-partnerstack",
+      "name": "Create Partner in PartnerStack (B2B SaaS)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1420, 460],
+      "notes": "Runs for all partner_type=reseller regardless of market. PartnerStack API v2."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assemble tracking link for the appropriate network\nconst partnerData = $node['Validate & Normalize Partner Data'].json;\nconst isRU = partnerData.is_russian_market;\n\n// Network-specific link construction\nlet networkTrackingLink = '';\nlet networkPartnerId = '';\n\nif (isRU) {\n  // Admitad: tracking links are generated by the publisher dashboard\n  // POST /v3/advcampaigns/{advertiser_id}/deeplink/ returns deeplink URL\n  const admitadResponse = $node['Create Partner in Admitad (RU)'].json;\n  networkPartnerId = admitadResponse?.id || admitadResponse?.partner_id || 'PENDING';\n  networkTrackingLink = `https://ad.admitad.com/g/${networkPartnerId}/?ulp=https://yourcompany.com`;\n} else {\n  const impactResponse = $node['Create Partner in Impact.com (Global)'].json;\n  networkPartnerId = impactResponse?.PartnerId || impactResponse?.partnerId || 'PENDING';\n  networkTrackingLink = `https://impact.go2cloud.org/aff_c?offer_id={{ $env.IMPACT_PROGRAM_ID }}&aff_id=${networkPartnerId}`;\n}\n\n// UTM-wrapped link (will be shortened in next node)\nconst utmParams = new URLSearchParams({\n  utm_source: 'affiliate',\n  utm_medium: isRU ? 'admitad' : 'impact',\n  utm_campaign: partnerData.partner_type,\n  utm_content: partnerData.email.replace('@', '_at_')\n});\n\nreturn [{\n  json: {\n    ...partnerData,\n    network_partner_id: networkPartnerId,\n    tracking_link_raw: networkTrackingLink,\n    tracking_link_utm: `${networkTrackingLink}&${utmParams.toString()}`,\n    network: isRU ? 'admitad' : 'impact'\n  }\n}];"
+      },
+      "id": "assemble-tracking-link",
+      "name": "Assemble Tracking Link",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1640, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api-ssl.bitly.com/v4/shorten",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.BITLY_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "long_url", "value": "={{ $json.tracking_link_utm }}" },
+            { "name": "group_guid", "value": "={{ $env.BITLY_GROUP_GUID }}" }
+          ]
+        },
+        "options": {
+          "timeout": 10000,
+          "batching": { "batch": { "batchSize": 1, "batchInterval": 200 } }
+        }
+      },
+      "id": "shorten-link-bitly",
+      "name": "Shorten Link via Bitly",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1860, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE partners SET\n  network_partner_id = '{{ $node[\"Assemble Tracking Link\"].json.network_partner_id }}',\n  network = '{{ $node[\"Assemble Tracking Link\"].json.network }}',\n  tracking_link = '{{ $json.link }}',\n  status = 'pending_review',\n  updated_at = NOW()\nWHERE email = '{{ $node[\"Validate & Normalize Partner Data\"].json.email }}';"
+      },
+      "id": "update-partner-link",
+      "name": "Store Tracking Link → PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2080, 300],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.FROM_EMAIL }}",
+        "fromName": "={{ $env.FROM_NAME }}",
+        "toEmail": "={{ $node[\"Validate & Normalize Partner Data\"].json.email }}",
+        "subject": "Welcome to Our Partner Program — Your Tracking Link is Ready",
+        "emailType": "html",
+        "message": "<!DOCTYPE html><html><body style='font-family:sans-serif;max-width:600px;margin:0 auto'>\n<h2>Welcome, {{ $node['Validate & Normalize Partner Data'].json.first_name }}! 🎉</h2>\n<p>Your partner application has been received. Our team will review it within 1-2 business days.</p>\n<h3>Your Tracking Link</h3>\n<p style='background:#f5f5f5;padding:12px;border-radius:4px;word-break:break-all'>\n  <strong>{{ $node['Shorten Link via Bitly'].json.link }}</strong>\n</p>\n<p>Use this link in all your promotions. Commissions are tracked automatically.</p>\n<h3>Next Steps</h3>\n<ol>\n  <li>Wait for approval email (1-2 business days)</li>\n  <li>Access your partner portal: <a href='{{ $env.PORTAL_BASE_URL }}'>{{ $env.PORTAL_BASE_URL }}</a></li>\n  <li>Review our partner guide and marketing materials</li>\n  <li>Start promoting — your first commission is waiting</li>\n</ol>\n<p>Questions? Reply to this email or contact partners@yourcompany.com</p>\n<hr/>\n<p style='color:#888;font-size:12px'>Network: {{ $node['Assemble Tracking Link'].json.network }} | Partner ID: {{ $node['Assemble Tracking Link'].json.network_partner_id }}</p>\n</body></html>"
+      },
+      "id": "send-welcome-email",
+      "name": "Send Welcome Email (SMTP)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [2300, 200],
+      "credentials": { "smtp": { "id": "smtp-main", "name": "SMTP Main" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $node[\"Validate & Normalize Partner Data\"].json.is_russian_market }}", "value2": false }]
+        }
+      },
+      "id": "route-crm",
+      "name": "Route CRM (HubSpot vs amoCRM)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2300, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.HUBSPOT_ACCESS_TOKEN }}" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "email", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.email }}" },
+            { "name": "firstname", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.first_name }}" },
+            { "name": "lastname", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.last_name }}" },
+            { "name": "company", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.company }}" },
+            { "name": "website", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.website }}" },
+            { "name": "partner_type", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.partner_type }}" },
+            { "name": "partner_network", "value": "={{ $node[\"Assemble Tracking Link\"].json.network }}" },
+            { "name": "hs_lead_status", "value": "CONNECTED" }
+          ]
+        }
+      },
+      "id": "create-hubspot-contact",
+      "name": "Create Contact in HubSpot (Global)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2520, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.AMOCRM_SUBDOMAIN }}.amocrm.ru/api/v4/contacts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.AMOCRM_ACCESS_TOKEN }}" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "name", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.first_name }} {{ $node[\"Validate & Normalize Partner Data\"].json.last_name }}" },
+            { "name": "first_name", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.first_name }}" },
+            { "name": "last_name", "value": "={{ $node[\"Validate & Normalize Partner Data\"].json.last_name }}" }
+          ]
+        }
+      },
+      "id": "create-amocrm-contact",
+      "name": "Create Contact in amoCRM (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2520, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [{
+            "name": "text",
+            "value": "=:handshake: *New Partner Application*\nName: {{ $node['Validate & Normalize Partner Data'].json.first_name }} {{ $node['Validate & Normalize Partner Data'].json.last_name }}\nEmail: {{ $node['Validate & Normalize Partner Data'].json.email }}\nCompany: {{ $node['Validate & Normalize Partner Data'].json.company }}\nCountry: {{ $node['Validate & Normalize Partner Data'].json.country }}\nNetwork: {{ $node['Assemble Tracking Link'].json.network }}\nType: {{ $node['Validate & Normalize Partner Data'].json.partner_type }}\nTracking: {{ $node['Shorten Link via Bitly'].json.link }}"
+          }]
+        }
+      },
+      "id": "slack-notify-team",
+      "name": "Notify Team (Slack)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2740, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"status\": \"success\", \"message\": \"Application received\", \"tracking_link\": \"{{ $node['Shorten Link via Bitly'].json.link }}\", \"partner_id\": \"{{ $node['Assemble Tracking Link'].json.network_partner_id }}\" }"
+      },
+      "id": "respond-success",
+      "name": "Respond: Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2960, 300]
+    }
+  ],
+  "connections": {
+    "Webhook: Partner Onboarding Form": { "main": [[{ "node": "Validate & Normalize Partner Data", "type": "main", "index": 0 }]] },
+    "Validate & Normalize Partner Data": { "main": [[{ "node": "Check Duplicate Partner (Postgres)", "type": "main", "index": 0 }]] },
+    "Check Duplicate Partner (Postgres)": { "main": [[{ "node": "IF: Not a Duplicate", "type": "main", "index": 0 }]] },
+    "IF: Not a Duplicate": {
+      "main": [
+        [{ "node": "Insert Partner → PostgreSQL", "type": "main", "index": 0 }],
+        [{ "node": "Respond: Already Registered", "type": "main", "index": 0 }]
+      ]
+    },
+    "Insert Partner → PostgreSQL": { "main": [[{ "node": "Route by Market (RU vs Global)", "type": "main", "index": 0 }]] },
+    "Route by Market (RU vs Global)": {
+      "main": [
+        [{ "node": "Create Partner in Admitad (RU)", "type": "main", "index": 0 }],
+        [{ "node": "Create Partner in Impact.com (Global)", "type": "main", "index": 0 }, { "node": "Create Partner in PartnerStack (B2B SaaS)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Create Partner in Admitad (RU)": { "main": [[{ "node": "Assemble Tracking Link", "type": "main", "index": 0 }]] },
+    "Create Partner in Impact.com (Global)": { "main": [[{ "node": "Assemble Tracking Link", "type": "main", "index": 0 }]] },
+    "Create Partner in PartnerStack (B2B SaaS)": { "main": [[{ "node": "Assemble Tracking Link", "type": "main", "index": 0 }]] },
+    "Assemble Tracking Link": { "main": [[{ "node": "Shorten Link via Bitly", "type": "main", "index": 0 }]] },
+    "Shorten Link via Bitly": { "main": [[{ "node": "Store Tracking Link → PostgreSQL", "type": "main", "index": 0 }]] },
+    "Store Tracking Link → PostgreSQL": {
+      "main": [[
+        { "node": "Send Welcome Email (SMTP)", "type": "main", "index": 0 },
+        { "node": "Route CRM (HubSpot vs amoCRM)", "type": "main", "index": 0 }
+      ]]
+    },
+    "Send Welcome Email (SMTP)": { "main": [[{ "node": "Notify Team (Slack)", "type": "main", "index": 0 }]] },
+    "Route CRM (HubSpot vs amoCRM)": {
+      "main": [
+        [{ "node": "Create Contact in HubSpot (Global)", "type": "main", "index": 0 }],
+        [{ "node": "Create Contact in amoCRM (RU)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Create Contact in HubSpot (Global)": { "main": [[{ "node": "Notify Team (Slack)", "type": "main", "index": 0 }]] },
+    "Create Contact in amoCRM (RU)": { "main": [[{ "node": "Notify Team (Slack)", "type": "main", "index": 0 }]] },
+    "Notify Team (Slack)": { "main": [[{ "node": "Respond: Success", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["affiliate", "onboarding", "impact", "admitad", "partnerstack"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

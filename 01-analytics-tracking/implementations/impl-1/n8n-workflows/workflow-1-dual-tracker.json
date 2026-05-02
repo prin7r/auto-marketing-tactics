@@ -1,0 +1,334 @@
+{
+  "name": "Analytics — 1. Dual Tracker (GA4 + Яндекс.Метрика)",
+  "active": true,
+  "id": "dual-tracker-wf-001",
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dual-track",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "webhook-ingest",
+      "name": "Webhook — Receive Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalize inbound event payload\n// Input: DualTrackEvent from ai-scripts/event-schema.ts\nconst body = $input.first().json.body || $input.first().json;\n\nif (!body.event_name) {\n  throw new Error('event_name is required');\n}\n\nconst clientId = body.client_id || `anon_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;\nconst eventId = body.event_id || `${body.event_name}_${clientId}_${Date.now()}`;\nconst market = body.market || (body.lang === 'ru' || body.country === 'RU' ? 'ru' : 'global');\n\nreturn [{\n  json: {\n    event_name: body.event_name,\n    event_id: eventId,\n    client_id: clientId,\n    market: market,\n    session_id: body.session_id || null,\n    user_id: body.user_id || null,\n    page_url: body.page_url || body.url || '',\n    page_title: body.page_title || '',\n    referrer: body.referrer || '',\n    utm_source: body.utm_source || '',\n    utm_medium: body.utm_medium || '',\n    utm_campaign: body.utm_campaign || '',\n    utm_content: body.utm_content || '',\n    utm_term: body.utm_term || '',\n    event_params: body.event_params || {},\n    revenue: body.revenue || null,\n    currency: body.currency || 'RUB',\n    timestamp_ms: body.timestamp_ms || Date.now(),\n    ip: $input.first().json.headers?.['x-forwarded-for'] || '',\n    user_agent: $input.first().json.headers?.['user-agent'] || ''\n  }\n}];"
+      },
+      "id": "normalize-event",
+      "name": "Normalize Event Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Dedup check via Redis SETNX with 1h TTL\n// Prevents double-counting if client retries the same event_id\nconst eventId = $input.first().json.event_id;\nconst redisHost = process.env.QUEUE_BULL_REDIS_HOST || 'redis';\nconst redisPort = parseInt(process.env.QUEUE_BULL_REDIS_PORT || '6379');\nconst redisPass = process.env.REDIS_PASSWORD || '';\n\n// We use the Redis node for actual SET; here just compute the key\nreturn [{\n  json: {\n    ...$input.first().json,\n    dedup_key: `dedup:event:${eventId}`,\n    dedup_ttl_seconds: 3600\n  }\n}];"
+      },
+      "id": "prepare-dedup",
+      "name": "Prepare Dedup Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "operation": "set",
+        "key": "={{ $json.dedup_key }}",
+        "value": "1",
+        "keyType": "automatic",
+        "expire": true,
+        "ttl": "={{ $json.dedup_ttl_seconds }}"
+      },
+      "id": "redis-dedup-set",
+      "name": "Redis — SETNX Dedup",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [900, 300],
+      "credentials": {
+        "redis": {
+          "id": "redis-analytics-creds",
+          "name": "Analytics Redis"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-not-duplicate",
+              "leftValue": "={{ $json.dedup_result }}",
+              "rightValue": "0",
+              "operator": {
+                "type": "number",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-duplicate",
+      "name": "Is Duplicate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build GA4 Measurement Protocol payload\n// Docs: https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference\nconst ev = $input.first().json;\n\nconst payload = {\n  client_id: ev.client_id,\n  timestamp_micros: ev.timestamp_ms * 1000,\n  events: [\n    {\n      name: ev.event_name,\n      params: {\n        session_id: ev.session_id,\n        engagement_time_msec: 100,\n        page_location: ev.page_url,\n        page_title: ev.page_title,\n        source: ev.utm_source || undefined,\n        medium: ev.utm_medium || undefined,\n        campaign: ev.utm_campaign || undefined,\n        ...(ev.revenue ? {\n          currency: ev.currency,\n          value: ev.revenue\n        } : {}),\n        ...ev.event_params\n      }\n    }\n  ]\n};\n\nif (ev.user_id) {\n  payload.user_id = ev.user_id;\n}\n\nreturn [{\n  json: {\n    ga4_url: `https://www.google-analytics.com/mp/collect?measurement_id=${process.env.GA4_MEASUREMENT_ID}&api_secret=${process.env.GA4_API_SECRET}`,\n    ga4_payload: payload,\n    // pass through for YM branch\n    original_event: ev\n  }\n}];"
+      },
+      "id": "build-ga4-payload",
+      "name": "Build GA4 MP Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Яндекс.Метрика Hits API payload\n// TODO: verify exact endpoint path for goal reachGoal via server-side Hits API v2\n// Current endpoint: https://mc.yandex.ru/watch/{counter_id}\n// Params reference: https://yandex.ru/dev/metrika/doc/api2/hits/\nconst ev = $input.first().json.original_event || $input.first().json;\n\nconst counterId = process.env.YM_COUNTER_ID;\n\n// Build browser-info string for standard hit\nconst parts = [\n  `rn:${Math.floor(Math.random() * 1e9)}`,\n  `c:1`,\n  `et:pageview`,\n  ev.page_url ? `u:${encodeURIComponent(ev.page_url)}` : '',\n  ev.referrer ? `r:${encodeURIComponent(ev.referrer)}` : '',\n  ev.page_title ? `t:${encodeURIComponent(ev.page_title)}` : ''\n].filter(Boolean).join(';');\n\n// For goal hit, use separate ym(id, 'reachGoal', goal_id) style\nconst isGoal = ['purchase', 'lead', 'signup', 'form_submit', 'contact'].includes(ev.event_name);\n\nreturn [{\n  json: {\n    ym_url: `https://mc.yandex.ru/watch/${counterId}`,\n    ym_params: {\n      'browser-info': parts,\n      // client_id for cross-session stitching\n      '_ym_uid': ev.client_id,\n      // pass UTMs to Metrica\n      ...(ev.utm_source ? { 'utm_source': ev.utm_source } : {}),\n      ...(ev.utm_medium ? { 'utm_medium': ev.utm_medium } : {}),\n      ...(ev.utm_campaign ? { 'utm_campaign': ev.utm_campaign } : {})\n    },\n    ym_is_goal: isGoal,\n    ym_goal_id: ev.event_name,\n    original_event: ev\n  }\n}];"
+      },
+      "id": "build-ym-payload",
+      "name": "Build YM Hits Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 400]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.ga4_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ga4_payload) }}",
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "send-ga4-hit",
+      "name": "POST → GA4 Measurement Protocol",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 200]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.ym_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (server-side relay; n8n analytics pipeline)"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "browser-info",
+              "value": "={{ $json.ym_params['browser-info'] }}"
+            },
+            {
+              "name": "_ym_uid",
+              "value": "={{ $json.ym_params['_ym_uid'] }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "send-ym-hit",
+      "name": "GET → Яндекс.Метрика Hits",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log event to ClickHouse staging for deferred warehouse load\n// Uses ClickHouse HTTP interface with JSONEachRow format\nconst ev = $input.all()[0].json.original_event || $input.all()[0].json;\nconst ga4Status = $input.all()[0].json.statusCode || 200;\nconst ymStatus = $input.all()[1]?.json?.statusCode || 200;\n\nconst row = {\n  event_id: ev.event_id,\n  event_name: ev.event_name,\n  client_id: ev.client_id,\n  user_id: ev.user_id || '',\n  session_id: ev.session_id || '',\n  market: ev.market,\n  page_url: ev.page_url,\n  referrer: ev.referrer || '',\n  utm_source: ev.utm_source || '',\n  utm_medium: ev.utm_medium || '',\n  utm_campaign: ev.utm_campaign || '',\n  utm_content: ev.utm_content || '',\n  utm_term: ev.utm_term || '',\n  revenue: ev.revenue || 0,\n  currency: ev.currency || 'RUB',\n  event_params: JSON.stringify(ev.event_params || {}),\n  ga4_sent: ga4Status >= 200 && ga4Status < 300 ? 1 : 0,\n  ym_sent: ymStatus >= 200 && ymStatus < 300 ? 1 : 0,\n  event_ts: new Date(ev.timestamp_ms).toISOString().replace('T', ' ').replace('Z', '')\n};\n\nreturn [{ json: { row_json: JSON.stringify(row) } }];"
+      },
+      "id": "prepare-ch-log",
+      "name": "Prepare ClickHouse Log Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 300]
+    },
+    {
+      "parameters": {
+        "url": "=http://{{ $env.CLICKHOUSE_HOST }}:{{ $env.CLICKHOUSE_PORT }}/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-ClickHouse-User",
+              "value": "={{ $env.CLICKHOUSE_USER }}"
+            },
+            {
+              "name": "X-ClickHouse-Key",
+              "value": "={{ $env.CLICKHOUSE_PASSWORD }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/x-ndjson"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/x-ndjson",
+        "body": "={{ $json.row_json }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "=INSERT INTO {{ $env.CLICKHOUSE_DB }}.events FORMAT JSONEachRow"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 5000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "insert-ch-event",
+      "name": "ClickHouse — Insert event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\": true, \"event_id\": \"{{ $('normalize-event').first().json.event_id }}\"}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-ok",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [2220, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"ok\": true, \"skipped\": true, \"reason\": \"duplicate\"}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-duplicate",
+      "name": "Respond — Duplicate Skipped",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 520]
+    }
+  ],
+  "connections": {
+    "Webhook — Receive Event": {
+      "main": [
+        [{ "node": "Normalize Event Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Normalize Event Payload": {
+      "main": [
+        [{ "node": "Prepare Dedup Key", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare Dedup Key": {
+      "main": [
+        [{ "node": "Redis — SETNX Dedup", "type": "main", "index": 0 }]
+      ]
+    },
+    "Redis — SETNX Dedup": {
+      "main": [
+        [{ "node": "Is Duplicate?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Is Duplicate?": {
+      "main": [
+        [
+          { "node": "Build GA4 MP Payload", "type": "main", "index": 0 },
+          { "node": "Build YM Hits Payload", "type": "main", "index": 0 }
+        ],
+        [{ "node": "Respond — Duplicate Skipped", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build GA4 MP Payload": {
+      "main": [
+        [{ "node": "POST → GA4 Measurement Protocol", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build YM Hits Payload": {
+      "main": [
+        [{ "node": "GET → Яндекс.Метрика Hits", "type": "main", "index": 0 }]
+      ]
+    },
+    "POST → GA4 Measurement Protocol": {
+      "main": [
+        [{ "node": "Prepare ClickHouse Log Row", "type": "main", "index": 0 }]
+      ]
+    },
+    "GET → Яндекс.Метрика Hits": {
+      "main": [
+        [{ "node": "Prepare ClickHouse Log Row", "type": "main", "index": 1 }]
+      ]
+    },
+    "Prepare ClickHouse Log Row": {
+      "main": [
+        [{ "node": "ClickHouse — Insert event", "type": "main", "index": 0 }]
+      ]
+    },
+    "ClickHouse — Insert event": {
+      "main": [
+        [{ "node": "Respond 200 OK", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}

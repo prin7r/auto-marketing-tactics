@@ -1,0 +1,273 @@
+{
+  "name": "Workflow 3: Case Study Generator — High-NPS → Claude Opus 4.7 → HubSpot + Notion → Publish",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "case-study-trigger",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node_trigger_case",
+      "name": "Webhook: Case Study Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "position": [240, 300],
+      "webhookId": "case-study-trigger",
+      "typeVersion": 1,
+      "notes": "Triggered by Workflow 2 for high-NPS reviews. Payload: { review_id, author, rating, text, source, topics }"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "resource": "contact",
+        "filters": {
+          "filterGroups": [{
+            "filters": [{
+              "propertyName": "email",
+              "operator": "EQ",
+              "value": "={{ $json.author_email || '' }}"
+            }]
+          }]
+        },
+        "additionalFields": {
+          "properties": "firstname,lastname,company,jobtitle,lifecyclestage,hs_analytics_revenue,associateddeals"
+        },
+        "options": {}
+      },
+      "id": "node_hubspot_contact",
+      "name": "HubSpot: Get Contact + Deals",
+      "type": "n8n-nodes-base.hubspot",
+      "position": [460, 300],
+      "typeVersion": 2,
+      "credentials": { "hubspotApi": { "id": "hubspot_cred", "name": "HubSpot" } },
+      "notes": "Enriches review with CRM data: company, deal size, industry, lifecycle stage"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ parseFloat($json.properties?.hs_analytics_revenue || 0) }}",
+              "operation": "largerEqual",
+              "value2": "={{ parseFloat($env.CASE_STUDY_LTV_MIN || 500) }}"
+            }
+          ]
+        }
+      },
+      "id": "node_ltv_check",
+      "name": "IF: LTV Above Threshold?",
+      "type": "n8n-nodes-base.if",
+      "position": [680, 300],
+      "typeVersion": 1,
+      "notes": "Only generate case studies for customers above minimum LTV threshold (configured in .env)"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT r.id, r.author_name, r.rating, r.text, r.source, r.topics, r.review_date\n  FROM reviews r WHERE r.id = $1 LIMIT 1",
+        "additionalFields": {
+          "queryParams": "={{ [$json.review_id] }}"
+        }
+      },
+      "id": "node_get_review",
+      "name": "Postgres: Get Full Review",
+      "type": "n8n-nodes-base.postgres",
+      "position": [900, 240],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build enriched context for Claude Opus case study generation\nconst review = $('Postgres: Get Full Review').item.json;\nconst contact = $('HubSpot: Get Contact + Deals').item.json;\nconst props = contact?.properties || {};\n\nconst context = {\n  customer_name: props.firstname ? `${props.firstname} ${props.lastname}`.trim() : review.author_name,\n  company: props.company || 'Unknown Company',\n  job_title: props.jobtitle || '',\n  industry: props.industry || '',\n  deal_value_usd: parseFloat(props.hs_analytics_revenue || 0).toFixed(0),\n  review_text: review.text,\n  review_rating: review.rating,\n  review_platform: review.source,\n  review_date: review.review_date,\n  topics: Array.isArray(review.topics) ? review.topics : []\n};\n\nreturn [{ json: context }];"
+      },
+      "id": "node_build_context",
+      "name": "Code: Build Case Study Context",
+      "type": "n8n-nodes-base.code",
+      "position": [1120, 240],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "model": "claude-opus-4-7",
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=You are a B2B content strategist writing customer case studies for marketing. Based on the information below, write a complete case study draft.\n\nStructure (use these exact headers as H2 markdown):\n1. ## Customer Profile\n2. ## The Challenge\n3. ## Our Solution\n4. ## Key Results\n5. ## Customer Quote\n6. ## Implementation Timeline\n7. ## Why They Chose Us\n\nGuidelines:\n- Write in third-person professional tone\n- Be specific — use numbers, percentages, timeframes where available\n- The quote in section 5 should be adapted from the customer's review text\n- Keep total length 400–600 words\n- Do NOT invent metrics you don't have — use placeholders like [METRIC: X%] for unknowns\n- Add an FTC disclosure note at the end: *Customer results may vary. This review reflects the individual experience of {{ customer_name }} at {{ company }}.*\n\nCustomer Data:\n- Name: {{ $json.customer_name }}\n- Company: {{ $json.company }}\n- Job Title: {{ $json.job_title }}\n- Industry: {{ $json.industry }}\n- Deal Value: ${{ $json.deal_value_usd }}\n- Review Platform: {{ $json.review_platform }}\n- Review Rating: {{ $json.review_rating }}/5\n- Review Topics: {{ $json.topics.join(', ') }}\n\nOriginal Review:\n{{ $json.review_text }}\n\nReturn ONLY the markdown content, no preamble."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node_claude_opus_draft",
+      "name": "Anthropic: Claude Opus 4.7 — Write Case Study",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "position": [1340, 240],
+      "typeVersion": 1,
+      "credentials": { "anthropicApi": { "id": "anthropic_cred", "name": "Anthropic" } },
+      "notes": "Claude Opus 4.7: highest quality model for long-form content. Generates full case study draft in markdown."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract the case study markdown from Claude's response\nconst raw = $json.content?.[0]?.text || $json.text || '';\nconst context = $('Code: Build Case Study Context').item.json;\n\n// Generate slug-friendly title\nconst company = context.company.replace(/[^a-zA-Z0-9\\u0400-\\u04FF ]/g, '').substring(0, 40);\nconst date = new Date().toISOString().split('T')[0];\nconst title = `Case Study: How ${company} ${context.topics[0] || 'achieved results'} with Us`;\n\nreturn [{ json: {\n  title,\n  markdown: raw,\n  company: context.company,\n  customer_name: context.customer_name,\n  review_platform: context.review_platform,\n  deal_value_usd: context.deal_value_usd,\n  topics: context.topics,\n  slug: title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),\n  draft_date: date,\n  status: 'draft'\n} }];"
+      },
+      "id": "node_extract_draft",
+      "name": "Code: Extract + Titlize Draft",
+      "type": "n8n-nodes-base.code",
+      "position": [1560, 240],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "resource": "page",
+        "databaseId": "={{ $env.NOTION_CASE_STUDIES_DB }}",
+        "title": "={{ $json.title }}",
+        "propertiesUi": {
+          "propertyValues": [
+            { "key": "Status", "type": "select", "selectValue": "Draft — Pending Approval" },
+            { "key": "Company", "type": "richText", "textContent": "={{ $json.company }}" },
+            { "key": "Customer", "type": "richText", "textContent": "={{ $json.customer_name }}" },
+            { "key": "Platform", "type": "richText", "textContent": "={{ $json.review_platform }}" },
+            { "key": "Topics", "type": "multiSelect", "multiSelectValue": "={{ $json.topics }}" },
+            { "key": "Draft Date", "type": "date", "dateValue": "={{ $json.draft_date }}" },
+            { "key": "Slug", "type": "richText", "textContent": "={{ $json.slug }}" }
+          ]
+        },
+        "blockUi": {
+          "blockValues": [
+            {
+              "type": "paragraph",
+              "textContent": "={{ $json.markdown }}"
+            }
+          ]
+        }
+      },
+      "id": "node_notion_create",
+      "name": "Notion: Create Case Study Draft Page",
+      "type": "n8n-nodes-base.notion",
+      "position": [1780, 240],
+      "typeVersion": 2.2,
+      "credentials": { "notionApi": { "id": "notion_cred", "name": "Notion" } },
+      "notes": "Creates draft page in Notion Case Studies database with Status = 'Draft — Pending Approval'"
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "resource": "note",
+        "objectType": "deal",
+        "associations": [{ "toObjectType": "deal", "toId": "" }],
+        "additionalFields": {
+          "body": "=Case study draft created for {{ $json.company }}.\n\nNotion draft: {{ $('Notion: Create Case Study Draft Page').item.json.url }}\n\nReview ({{ $json.review_platform }}, {{ $('Code: Build Case Study Context').item.json.review_rating }}/5):\n{{ $('Code: Build Case Study Context').item.json.review_text | truncate(400) }}\n\nStatus: Draft — Pending marketing approval"
+        }
+      },
+      "id": "node_hubspot_note",
+      "name": "HubSpot: Add Note to Deal",
+      "type": "n8n-nodes-base.hubspot",
+      "position": [2000, 240],
+      "typeVersion": 2,
+      "credentials": { "hubspotApi": { "id": "hubspot_cred", "name": "HubSpot" } }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=📄 *NEW CASE STUDY DRAFT*\n\n{{ $json.title }}\n\nCompany: {{ $json.company }}\nTopics: {{ $json.topics.join(', ') }}\nDeal Value: ${{ $json.deal_value_usd }}\n\nNotion draft ready for approval.\n\nStatus: _Pending marketing review_",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "node_telegram_case",
+      "name": "Telegram: Notify Marketing Team",
+      "type": "n8n-nodes-base.telegram",
+      "position": [2220, 240],
+      "typeVersion": 1.1,
+      "credentials": { "telegramApi": { "id": "telegram_cred", "name": "Telegram" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO case_studies (review_id, company, customer_name, title, slug, draft_markdown, notion_url, hubspot_deal_id, status, created_at)\n  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'draft_pending', NOW())\n  RETURNING id",
+        "additionalFields": {
+          "queryParams": "={{ [\n  $('Webhook: Case Study Trigger').item.json.review_id,\n  $json.company,\n  $json.customer_name,\n  $json.title,\n  $json.slug,\n  $json.markdown,\n  $('Notion: Create Case Study Draft Page').item.json.url || '',\n  ''\n] }}"
+        }
+      },
+      "id": "node_save_case_study",
+      "name": "Postgres: Save Case Study Record",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2440, 240],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'triggered', case_study_id: $json.id }) }}"
+      },
+      "id": "node_respond_triggered",
+      "name": "Respond: Case Study Queued",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [2660, 240],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (entity_type, entity_id, action, actor, metadata)\n  VALUES ('review', $1, 'case_study_skipped_ltv', 'n8n-workflow-3', $2::jsonb);",
+        "additionalFields": {
+          "queryParams": "={{ [$json.review_id, JSON.stringify({ reason: 'ltv_below_threshold', threshold: $env.CASE_STUDY_LTV_MIN })] }}"
+        }
+      },
+      "id": "node_log_ltv_skip",
+      "name": "Postgres: Log LTV Skip",
+      "type": "n8n-nodes-base.postgres",
+      "position": [680, 480],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    }
+  ],
+  "connections": {
+    "Webhook: Case Study Trigger": {
+      "main": [[ { "node": "HubSpot: Get Contact + Deals", "type": "main", "index": 0 } ]]
+    },
+    "HubSpot: Get Contact + Deals": {
+      "main": [[ { "node": "IF: LTV Above Threshold?", "type": "main", "index": 0 } ]]
+    },
+    "IF: LTV Above Threshold?": {
+      "main": [
+        [ { "node": "Postgres: Get Full Review", "type": "main", "index": 0 } ],
+        [ { "node": "Postgres: Log LTV Skip", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Postgres: Get Full Review": {
+      "main": [[ { "node": "Code: Build Case Study Context", "type": "main", "index": 0 } ]]
+    },
+    "Code: Build Case Study Context": {
+      "main": [[ { "node": "Anthropic: Claude Opus 4.7 — Write Case Study", "type": "main", "index": 0 } ]]
+    },
+    "Anthropic: Claude Opus 4.7 — Write Case Study": {
+      "main": [[ { "node": "Code: Extract + Titlize Draft", "type": "main", "index": 0 } ]]
+    },
+    "Code: Extract + Titlize Draft": {
+      "main": [[ { "node": "Notion: Create Case Study Draft Page", "type": "main", "index": 0 } ]]
+    },
+    "Notion: Create Case Study Draft Page": {
+      "main": [[ { "node": "HubSpot: Add Note to Deal", "type": "main", "index": 0 } ]]
+    },
+    "HubSpot: Add Note to Deal": {
+      "main": [[ { "node": "Telegram: Notify Marketing Team", "type": "main", "index": 0 } ]]
+    },
+    "Telegram: Notify Marketing Team": {
+      "main": [[ { "node": "Postgres: Save Case Study Record", "type": "main", "index": 0 } ]]
+    },
+    "Postgres: Save Case Study Record": {
+      "main": [[ { "node": "Respond: Case Study Queued", "type": "main", "index": 0 } ]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true
+  },
+  "tags": [{ "name": "reputation" }, { "name": "case-study" }, { "name": "content" }],
+  "meta": {
+    "description": "High-NPS customer review → HubSpot CRM enrichment → LTV filter → Claude Opus 4.7 case study draft → Notion approval page → HubSpot deal note → Telegram notification → PostgreSQL record."
+  }
+}

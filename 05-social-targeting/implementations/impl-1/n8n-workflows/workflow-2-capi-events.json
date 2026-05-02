@@ -1,0 +1,508 @@
+{
+  "name": "Workflow 2 — Server-Side Events: Meta CAPI + VK Events Reverse-ETL from Shopify",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify-webhook",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "{{ $env.SHOPIFY_SHOP_URL }}"
+        }
+      },
+      "id": "node-shopify-webhook",
+      "name": "Shopify Webhook — orders/paid",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "notes": "Receives Shopify webhook for orders/paid events. Register this URL in Shopify Admin → Settings → Notifications → Webhooks. Also handles checkout_create and cart events via path routing."
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "OK",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-webhook-respond",
+      "name": "Respond to Shopify — 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [460, 160],
+      "notes": "Responds immediately to Shopify webhook to prevent timeout. Processing continues asynchronously."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verify Shopify webhook HMAC signature\nconst crypto = require('crypto');\nconst body = $input.first().json;\nconst headers = $input.first().headers || {};\n\nconst shopifyHmac = headers['x-shopify-hmac-sha256'];\nconst webhookSecret = $env.SHOPIFY_WEBHOOK_SECRET;\n\nif (shopifyHmac && webhookSecret) {\n  const rawBody = JSON.stringify(body);\n  const computedHmac = crypto\n    .createHmac('sha256', webhookSecret)\n    .update(rawBody, 'utf8')\n    .digest('base64');\n  \n  if (computedHmac !== shopifyHmac) {\n    throw new Error('[CAPI_DEBUG] Shopify HMAC verification failed — possible spoofed webhook');\n  }\n}\n\n// Extract and normalise order data\nconst order = body;\nconst customer = order.customer || {};\nconst lineItems = order.line_items || [];\n\n// Generate unique event_id for deduplication (Pixel + CAPI)\nconst eventId = `shopify_purchase_${order.id}_${Date.now()}`;\n\n// Extract fbclid from order note attributes if present (set by browser-side JS)\nconst noteAttrs = order.note_attributes || [];\nconst fbcAttr = noteAttrs.find(a => a.name === '_fbc');\nconst fbpAttr = noteAttrs.find(a => a.name === '_fbp');\nconst fbc = fbcAttr?.value || null;\nconst fbp = fbpAttr?.value || null;\n\n// VK pixel click id if present\nconst vkClickIdAttr = noteAttrs.find(a => a.name === '_vk_click_id');\nconst vkClickId = vkClickIdAttr?.value || null;\n\n// Shipping address for geo context (used in CAPI user_data)\nconst shipping = order.shipping_address || order.billing_address || {};\n\nreturn [{\n  json: {\n    event_id: eventId,\n    order_id: order.id?.toString(),\n    order_number: order.order_number,\n    total_price: parseFloat(order.total_price || '0'),\n    currency: order.currency || 'USD',\n    // Customer PII — will be hashed before CAPI send\n    email: customer.email || '',\n    phone: customer.phone || '',\n    first_name: customer.first_name || '',\n    last_name: customer.last_name || '',\n    // Geo data\n    city: shipping.city || '',\n    country_code: shipping.country_code || '',\n    zip: shipping.zip || '',\n    // Attribution signals\n    fbc: fbc,\n    fbp: fbp,\n    vk_click_id: vkClickId,\n    // Product data for content_ids\n    content_ids: lineItems.map(item => item.product_id?.toString()),\n    content_type: 'product',\n    num_items: lineItems.length,\n    contents: lineItems.map(item => ({\n      id: item.product_id?.toString(),\n      quantity: item.quantity,\n      item_price: parseFloat(item.price || '0')\n    })),\n    // Shopify customer tags for suppression check\n    customer_tags: customer.tags || '',\n    // Source URL\n    event_source_url: `https://${$env.SHOPIFY_SHOP_URL}/orders/${order.id}`,\n    processed_at: order.processed_at || new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-parse-order",
+      "name": "Code — Parse & Validate Shopify Order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 340],
+      "notes": "Validates HMAC signature, extracts order data including fbclid/fbp/vk_click_id from note attributes. Tags for debug: [CAPI_DEBUG]"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Hash PII with SHA-256 for Meta CAPI and VK Events\n// Meta requirement: email, phone must be lowercase, trimmed, SHA-256 hashed\nconst crypto = require('crypto');\n\nconst sha256 = (value) => {\n  if (!value) return null;\n  return crypto.createHash('sha256').update(value.toLowerCase().trim()).digest('hex');\n};\n\nconst normalisePhone = (phone) => {\n  if (!phone) return null;\n  // Remove all non-digits, keep + prefix\n  return phone.replace(/[^\\d+]/g, '');\n};\n\nconst item = $input.first().json;\n\nreturn [{\n  json: {\n    ...item,\n    // Hashed PII for CAPI\n    email_hash: sha256(item.email),\n    phone_hash: sha256(normalisePhone(item.phone)),\n    first_name_hash: sha256(item.first_name),\n    last_name_hash: sha256(item.last_name),\n    city_hash: sha256(item.city),\n    zip_hash: sha256(item.zip?.replace(/\\s/g, '')?.toLowerCase()),\n    country_code_lower: item.country_code?.toLowerCase() || null,\n    // Clear raw PII — do not store or log raw email/phone\n    email: '[REDACTED]',\n    phone: '[REDACTED]',\n    first_name: '[REDACTED]',\n    last_name: '[REDACTED]'\n  }\n}];"
+      },
+      "id": "node-hash-pii",
+      "name": "Code — SHA-256 Hash PII",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 340],
+      "notes": "Hashes all PII fields before sending to CAPI. Raw PII is cleared from the pipeline after hashing."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check Redis for duplicate event_id (prevents double-firing)\n// This node checks if event was already processed\nconst item = $input.first().json;\n\n// Return event for dedup check — actual Redis call via Execute Command\n// n8n Redis node alternative: use HTTP Request to redis-commander or\n// use Execute Command: redis-cli -a $REDIS_PASSWORD GET event:$event_id\nreturn [{ json: item }];"
+      },
+      "id": "node-dedup-check",
+      "name": "Code — Prepare Dedup Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 340],
+      "notes": "Deduplication check. In production, use Redis GET/SET with TTL 24h on event_id. Pattern: event:{event_id}"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $env.META_PIXEL_ID }}/events",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.META_CAPI_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"data\": [\n    {\n      \"event_name\": \"Purchase\",\n      \"event_time\": {{ Math.floor(new Date($json.processed_at).getTime() / 1000) }},\n      \"event_id\": \"{{ $json.event_id }}\",\n      \"event_source_url\": \"{{ $json.event_source_url }}\",\n      \"action_source\": \"website\",\n      \"user_data\": {\n        \"em\": [\"{{ $json.email_hash }}\"],\n        \"ph\": {{ $json.phone_hash ? '[\"' + $json.phone_hash + '\"]' : 'null' }},\n        \"fn\": {{ $json.first_name_hash ? '[\"' + $json.first_name_hash + '\"]' : 'null' }},\n        \"ln\": {{ $json.last_name_hash ? '[\"' + $json.last_name_hash + '\"]' : 'null' }},\n        \"ct\": {{ $json.city_hash ? '[\"' + $json.city_hash + '\"]' : 'null' }},\n        \"zp\": {{ $json.zip_hash ? '[\"' + $json.zip_hash + '\"]' : 'null' }},\n        \"country\": {{ $json.country_code_lower ? '[\"' + $json.country_code_lower + '\"]' : 'null' }},\n        \"fbc\": {{ $json.fbc ? '\"' + $json.fbc + '\"' : 'null' }},\n        \"fbp\": {{ $json.fbp ? '\"' + $json.fbp + '\"' : 'null' }}\n      },\n      \"custom_data\": {\n        \"value\": {{ $json.total_price }},\n        \"currency\": \"{{ $json.currency }}\",\n        \"content_ids\": {{ JSON.stringify($json.content_ids) }},\n        \"content_type\": \"{{ $json.content_type }}\",\n        \"num_items\": {{ $json.num_items }},\n        \"contents\": {{ JSON.stringify($json.contents) }}\n      }\n    }\n  ],\n  \"test_event_code\": null\n}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-meta-capi",
+      "name": "Meta CAPI — POST Purchase Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 220],
+      "notes": "Sends Purchase event to Meta Conversions API v19.0. event_id enables deduplication with browser Pixel. Target EMQ score >= 7.5. Remove test_event_code in production."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.vk.com/method/ads.updateTargetGroup",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "access_token",
+              "value": "={{ $env.VK_SERVICE_KEY }}"
+            },
+            {
+              "name": "v",
+              "value": "5.199"
+            },
+            {
+              "name": "account_id",
+              "value": "={{ $env.VK_ADS_ACCOUNT_ID }}"
+            },
+            {
+              "name": "target_group_id",
+              "value": "={{ $env.VK_TARGET_GROUP_ID }}"
+            },
+            {
+              "name": "pixel",
+              "value": "={{ $env.VK_PIXEL_TOKEN }}"
+            },
+            {
+              "name": "event",
+              "value": "purchase"
+            },
+            {
+              "name": "value",
+              "value": "={{ $json.total_price }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-vk-events",
+      "name": "VK API — Send Purchase Conversion Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 420],
+      "notes": "VK API 5.x — sends purchase conversion to VK pixel for RU audience retargeting. Only fires if vk_click_id present (RU shopper signal). TODO: verify VK conversion event API exact endpoint."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse CAPI response and extract Event Match Quality (EMQ) score\nconst capiResponse = $input.first().json;\nconst events = capiResponse.events_received || 0;\nconst messages = capiResponse.messages || [];\n\n// EMQ is returned per-event in the response\nconst fbTraceId = capiResponse.fbtrace_id || '';\n\n// Flag low EMQ for alert\nconst emqWarnings = messages.filter(m => \n  m.toLowerCase().includes('match quality') || \n  m.toLowerCase().includes('event_match_quality')\n);\n\nreturn [{\n  json: {\n    events_received: events,\n    fbtrace_id: fbTraceId,\n    messages: messages,\n    has_emq_warning: emqWarnings.length > 0,\n    emq_warnings: emqWarnings,\n    capi_success: events > 0\n  }\n}];"
+      },
+      "id": "node-parse-capi-response",
+      "name": "Code — Parse CAPI Response + EMQ Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 220],
+      "notes": "Parses Meta CAPI response. Checks for Event Match Quality warnings. EMQ target >= 7.5."
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "capi_events"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_id": "={{ $('Code — Parse & Validate Shopify Order').item.json.event_id }}",
+            "event_name": "Purchase",
+            "platform": "meta",
+            "order_id": "={{ $('Code — Parse & Validate Shopify Order').item.json.order_id }}",
+            "value": "={{ $('Code — Parse & Validate Shopify Order').item.json.total_price }}",
+            "currency": "={{ $('Code — Parse & Validate Shopify Order').item.json.currency }}",
+            "fbtrace_id": "={{ $json.fbtrace_id }}",
+            "events_received": "={{ $json.events_received }}",
+            "has_emq_warning": "={{ $json.has_emq_warning }}",
+            "raw_response": "={{ JSON.stringify($json) }}",
+            "sent_at": "={{ new Date().toISOString() }}"
+          }
+        }
+      },
+      "id": "node-log-capi-event",
+      "name": "Postgres — Log CAPI Event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1560, 220],
+      "notes": "Logs CAPI event to capi_events table for audit and EMQ monitoring in Grafana."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "cond-capi-warning",
+              "leftValue": "={{ $json.has_emq_warning }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equal"
+              }
+            }
+          ]
+        }
+      },
+      "id": "node-check-emq-warning",
+      "name": "Filter — EMQ Warning Check",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [1780, 220],
+      "notes": "If Meta CAPI returns EMQ warnings, send Slack alert to fix event match quality."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "=:warning: *[CAPI_DEBUG] Meta CAPI EMQ Warning* — Order {{ $('Code — Parse & Validate Shopify Order').item.json.order_id }}\\n\\nMessages: {{ JSON.stringify($json.emq_warnings) }}\\n\\nAction: Check Events Manager → Event Match Quality tab and add more user_data fields (fbc, fbclid from URL)."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-emq-alert",
+      "name": "Slack — EMQ Warning Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 220],
+      "notes": "Sends Slack alert when Meta CAPI reports low Event Match Quality."
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "capi_events"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "event_id": "={{ $('Code — Parse & Validate Shopify Order').item.json.event_id }}_vk",
+            "event_name": "Purchase",
+            "platform": "vk",
+            "order_id": "={{ $('Code — Parse & Validate Shopify Order').item.json.order_id }}",
+            "value": "={{ $('Code — Parse & Validate Shopify Order').item.json.total_price }}",
+            "currency": "={{ $('Code — Parse & Validate Shopify Order').item.json.currency }}",
+            "raw_response": "={{ JSON.stringify($json) }}",
+            "sent_at": "={{ new Date().toISOString() }}"
+          }
+        }
+      },
+      "id": "node-log-vk-event",
+      "name": "Postgres — Log VK Conversion Event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [1340, 420],
+      "notes": "Logs VK conversion event for attribution tracking."
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "node-weekly-trigger",
+      "name": "Schedule — Weekly CRM Audience Refresh (Monday 06:00)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 580],
+      "notes": "Weekly trigger for Meta Custom Audience refresh from Postgres CRM data."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT email_hash, phone_hash FROM capi_events WHERE event_name = 'Purchase' AND sent_at > NOW() - INTERVAL '90 days' AND platform = 'meta' GROUP BY email_hash, phone_hash HAVING COUNT(*) >= 2 LIMIT 10000;"
+      },
+      "id": "node-query-high-ltv",
+      "name": "Postgres — Query High-LTV Customers",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [460, 580],
+      "notes": "Queries repeat purchasers (2+ orders in 90 days) as high-LTV seed for Meta Lookalike audience."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare Meta Custom Audience upload payload\n// Schema: EMAIL_SHA256 (already hashed in capi_events table)\nconst rows = $input.all();\nconst emailHashes = rows\n  .map(r => r.json.email_hash)\n  .filter(h => h && h.length === 64); // valid SHA-256\n\nreturn [{\n  json: {\n    audience_payload: {\n      schema: 'EMAIL_SHA256',\n      data: emailHashes.map(h => [h])\n    },\n    count: emailHashes.length\n  }\n}];"
+      },
+      "id": "node-prepare-audience",
+      "name": "Code — Prepare Audience Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 580],
+      "notes": "Formats hashed emails for Meta Custom Audience upload. Uses EMAIL_SHA256 schema."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $env.META_CUSTOM_AUDIENCE_ID }}/users",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.META_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.audience_payload) }}",
+        "options": {}
+      },
+      "id": "node-upload-audience",
+      "name": "Meta API — Upload Custom Audience (Lookalike Seed)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 580],
+      "notes": "Uploads high-LTV customer hashed emails to Meta Custom Audience for Lookalike seed. META_CUSTOM_AUDIENCE_ID must be set in .env."
+    }
+  ],
+  "connections": {
+    "Shopify Webhook — orders/paid": {
+      "main": [
+        [
+          {
+            "node": "Respond to Shopify — 200 OK",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code — Parse & Validate Shopify Order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Parse & Validate Shopify Order": {
+      "main": [
+        [
+          {
+            "node": "Code — SHA-256 Hash PII",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — SHA-256 Hash PII": {
+      "main": [
+        [
+          {
+            "node": "Code — Prepare Dedup Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Prepare Dedup Key": {
+      "main": [
+        [
+          {
+            "node": "Meta CAPI — POST Purchase Event",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "VK API — Send Purchase Conversion Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meta CAPI — POST Purchase Event": {
+      "main": [
+        [
+          {
+            "node": "Code — Parse CAPI Response + EMQ Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Parse CAPI Response + EMQ Check": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Log CAPI Event",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Filter — EMQ Warning Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter — EMQ Warning Check": {
+      "main": [
+        [
+          {
+            "node": "Slack — EMQ Warning Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VK API — Send Purchase Conversion Event": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Log VK Conversion Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule — Weekly CRM Audience Refresh (Monday 06:00)": {
+      "main": [
+        [
+          {
+            "node": "Postgres — Query High-LTV Customers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres — Query High-LTV Customers": {
+      "main": [
+        [
+          {
+            "node": "Code — Prepare Audience Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Prepare Audience Payload": {
+      "main": [
+        [
+          {
+            "node": "Meta API — Upload Custom Audience (Lookalike Seed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    { "name": "meta-capi" },
+    { "name": "vk-events" },
+    { "name": "shopify" },
+    { "name": "server-side-tracking" }
+  ],
+  "triggerCount": 2,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

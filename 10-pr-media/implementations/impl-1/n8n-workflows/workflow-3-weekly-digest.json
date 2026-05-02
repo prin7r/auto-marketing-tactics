@@ -1,0 +1,260 @@
+{
+  "name": "PR-03: Weekly PR KPI Digest → Notion + Slack",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "node-weekly-trigger",
+      "name": "Every Monday 09:00 MSK",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [240, 320],
+      "notes": "Fires every Monday at 09:00 Moscow time (UTC+3). Configured via GENERIC_TIMEZONE=Europe/Moscow in docker-compose.yml. For testing: change to every minute or use Manual Execute."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days') AS total_mentions_week,\n  COUNT(*) FILTER (WHERE sentiment = 'positive' AND created_at >= NOW() - INTERVAL '7 days') AS positive_mentions,\n  COUNT(*) FILTER (WHERE sentiment = 'negative' AND created_at >= NOW() - INTERVAL '7 days') AS negative_mentions,\n  COUNT(*) FILTER (WHERE sentiment = 'crisis' AND created_at >= NOW() - INTERVAL '7 days') AS crisis_mentions,\n  COUNT(*) FILTER (WHERE sentiment = 'neutral' AND created_at >= NOW() - INTERVAL '7 days') AS neutral_mentions,\n  ROUND(COUNT(*) FILTER (WHERE sentiment = 'positive' AND created_at >= NOW() - INTERVAL '7 days') * 100.0 / NULLIF(COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days'), 0), 1) AS positive_pct,\n  ROUND(AVG(reach) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days'), 0) AS avg_reach,\n  SUM(reach) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days') AS total_reach,\n  COUNT(DISTINCT source) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days') AS unique_sources\nFROM mentions;"
+      },
+      "id": "node-query-mention-stats",
+      "name": "Query — Mention Stats (7d)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [460, 200],
+      "notes": "Aggregates weekly mention metrics: total count, sentiment breakdown, positive%, average reach, total reach, unique source count. Uses PostgreSQL window functions over last 7 days."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM vw_share_of_voice\nWHERE period_start >= NOW() - INTERVAL '7 days'\nORDER BY mention_count DESC\nLIMIT 10;"
+      },
+      "id": "node-query-sov",
+      "name": "Query — Share of Voice",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [460, 340],
+      "notes": "Pulls top-10 sources by mention volume for Share of Voice analysis. Uses the vw_share_of_voice view from sql/002-views.sql."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) AS total_campaigns_week,\n  COUNT(*) FILTER (WHERE erid_token IS NOT NULL) AS campaigns_with_erid,\n  COUNT(*) FILTER (WHERE erid_token IS NULL) AS campaigns_without_erid,\n  ROUND(COUNT(*) FILTER (WHERE erid_token IS NOT NULL) * 100.0 / NULLIF(COUNT(*), 0), 1) AS erid_compliance_rate,\n  SUM(campaign_budget_rub) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days') AS total_influencer_spend_rub\nFROM campaigns\nWHERE created_at >= NOW() - INTERVAL '7 days';"
+      },
+      "id": "node-query-erid-compliance",
+      "name": "Query — ERID Compliance Rate",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [460, 480],
+      "notes": "Calculates ERID compliance rate for the week. MUST be 100% — any campaign without ERID is a legal violation. If compliance_rate < 100%, this appears as a critical finding in the digest."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  i.handle,\n  i.platform,\n  i.follower_count,\n  COUNT(c.id) AS campaigns_count,\n  SUM(c.campaign_budget_rub) AS total_spend_rub,\n  AVG(c.reach_actual) AS avg_reach\nFROM influencers i\nJOIN campaigns c ON c.influencer_handle = i.handle\nWHERE c.published_at >= NOW() - INTERVAL '7 days'\nGROUP BY i.handle, i.platform, i.follower_count\nORDER BY total_spend_rub DESC\nLIMIT 5;"
+      },
+      "id": "node-query-top-influencers",
+      "name": "Query — Top Influencers (7d)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [460, 620],
+      "notes": "Returns top 5 influencers by spend in the past 7 days. Used for creator ROI section of the weekly digest."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) AS pitches_sent_week,\n  COUNT(*) FILTER (WHERE status = 'opened') AS pitches_opened,\n  COUNT(*) FILTER (WHERE status = 'replied') AS pitches_replied,\n  COUNT(*) FILTER (WHERE status = 'placed') AS coverage_placed,\n  ROUND(COUNT(*) FILTER (WHERE status = 'opened') * 100.0 / NULLIF(COUNT(*), 0), 1) AS open_rate_pct,\n  ROUND(COUNT(*) FILTER (WHERE status = 'replied') * 100.0 / NULLIF(COUNT(*), 0), 1) AS reply_rate_pct,\n  ROUND(COUNT(*) FILTER (WHERE status = 'placed') * 100.0 / NULLIF(COUNT(*), 0), 1) AS placement_rate_pct\nFROM pitches\nWHERE created_at >= NOW() - INTERVAL '7 days';"
+      },
+      "id": "node-query-pitch-stats",
+      "name": "Query — Pitch Performance",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [460, 760],
+      "notes": "Weekly pitch performance: sent, opened, replied, placed (earned media). Placement rate is the key KPI — target >5% for B2B tech PR."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collect all query results\nconst mentionStats = $('Query — Mention Stats (7d)').first().json;\nconst sovData = $('Query — Share of Voice').all().map(i => i.json);\nconst eridCompliance = $('Query — ERID Compliance Rate').first().json;\nconst topInfluencers = $('Query — Top Influencers (7d)').all().map(i => i.json);\nconst pitchStats = $('Query — Pitch Performance').first().json;\n\nconst weekEnd = new Date();\nconst weekStart = new Date(weekEnd.getTime() - 7 * 24 * 60 * 60 * 1000);\nconst weekLabel = `${weekStart.toISOString().split('T')[0]} – ${weekEnd.toISOString().split('T')[0]}`;\n\n// Format SoV table for prompt\nconst sovTable = sovData.length > 0\n  ? sovData.map((r, i) => `${i+1}. ${r.source}: ${r.mention_count} mentions (${r.reach_total} total reach)`).join('\\n')\n  : 'No SoV data available';\n\n// Format influencers\nconst influencerTable = topInfluencers.length > 0\n  ? topInfluencers.map((r, i) => `${i+1}. @${r.handle} (${r.platform}): ${r.campaigns_count} posts, ₽${r.total_spend_rub} spend`).join('\\n')\n  : 'No influencer campaigns this week';\n\n// Flag compliance issues\nconst complianceAlert = eridCompliance.erid_compliance_rate < 100\n  ? `⚠️ COMPLIANCE WARNING: ${eridCompliance.campaigns_without_erid} campaigns published WITHOUT ERID. Legal exposure: ₽${eridCompliance.campaigns_without_erid * 100000}–₽${eridCompliance.campaigns_without_erid * 500000}. Immediate action required.`\n  : '✅ ERID compliance: 100% (all campaigns marked)';\n\nreturn [{\n  json: {\n    week_label: weekLabel,\n    mention_stats: mentionStats,\n    sov_table: sovTable,\n    erid_compliance: eridCompliance,\n    compliance_alert: complianceAlert,\n    top_influencers: influencerTable,\n    pitch_stats: pitchStats,\n    raw_sov: sovData,\n    raw_influencers: topInfluencers\n  }\n}];"
+      },
+      "id": "node-aggregate-kpis",
+      "name": "Aggregate All KPIs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 460],
+      "notes": "Merges all query results into a single data object for the Claude Sonnet executive summary. Also pre-formats tables and flags ERID compliance failures with fine exposure estimate."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-6\",\n  \"max_tokens\": 1500,\n  \"system\": \"You are a senior PR analyst writing a weekly executive summary for a B2B technology company's leadership team. The company operates in Russia (primary) and globally (secondary). Write in BOTH Russian and English — Russian first, then English translation. Be direct, data-driven, highlight anomalies. Format: structured markdown with sections. Keep total length under 1000 words.\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Generate a weekly PR digest for the period: {{ $json.week_label }}.\\n\\n## MENTION DATA\\nTotal mentions: {{ $json.mention_stats.total_mentions_week }}\\nPositive: {{ $json.mention_stats.positive_mentions }} ({{ $json.mention_stats.positive_pct }}%)\\nNegative: {{ $json.mention_stats.negative_mentions }}\\nCrisis: {{ $json.mention_stats.crisis_mentions }}\\nTotal reach: {{ $json.mention_stats.total_reach }}\\nUnique sources: {{ $json.mention_stats.unique_sources }}\\n\\n## SHARE OF VOICE (top sources)\\n{{ $json.sov_table }}\\n\\n## ERID / ФЗ-38 COMPLIANCE\\n{{ $json.compliance_alert }}\\nTotal influencer campaigns: {{ $json.erid_compliance.total_campaigns_week }}\\nWith ERID: {{ $json.erid_compliance.campaigns_with_erid }}\\nTotal influencer spend: ₽{{ $json.erid_compliance.total_influencer_spend_rub }}\\n\\n## TOP INFLUENCERS\\n{{ $json.top_influencers }}\\n\\n## PITCH PERFORMANCE\\nPitches sent: {{ $json.pitch_stats.pitches_sent_week }}\\nOpen rate: {{ $json.pitch_stats.open_rate_pct }}%\\nReply rate: {{ $json.pitch_stats.reply_rate_pct }}%\\nPlacements: {{ $json.pitch_stats.coverage_placed }}\\nPlacement rate: {{ $json.pitch_stats.placement_rate_pct }}%\\n\\nWrite the digest. Highlight the 2-3 most important insights. Flag any compliance issues in bold. End with 3 recommended actions for next week.\"\n    }\n  ]\n}",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "node-claude-digest",
+      "name": "Claude Sonnet 4.6 — Generate Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [900, 460],
+      "notes": "Claude Sonnet 4.6 generates bilingual (RU + EN) executive PR digest. Analyzes trends, flags compliance issues, recommends 3 actions. Costs ~$0.05-0.10 per digest. Runs once per week."
+    },
+    {
+      "parameters": {
+        "jsCode": "const claudeResponse = $input.first().json;\nconst digestText = claudeResponse.content[0].text;\nconst kpiData = $('Aggregate All KPIs').first().json;\n\nreturn [{\n  json: {\n    digest_text: digestText,\n    week_label: kpiData.week_label,\n    kpi_summary: {\n      total_mentions: kpiData.mention_stats.total_mentions_week,\n      positive_pct: kpiData.mention_stats.positive_pct,\n      total_reach: kpiData.mention_stats.total_reach,\n      erid_compliance_rate: kpiData.erid_compliance.erid_compliance_rate,\n      pitches_sent: kpiData.pitch_stats.pitches_sent_week,\n      placements: kpiData.pitch_stats.coverage_placed\n    },\n    compliance_alert: kpiData.compliance_alert,\n    generated_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-prepare-outputs",
+      "name": "Prepare Notion + Slack Payloads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 460]
+    },
+    {
+      "parameters": {
+        "authentication": "apiKey",
+        "resource": "page",
+        "operation": "create",
+        "databaseId": "={{ $env.NOTION_PR_DIGEST_DB_ID }}",
+        "title": "=PR Weekly Digest — {{ $json.week_label }}",
+        "propertiesUi": {
+          "propertyValues": [
+            {
+              "key": "Status",
+              "type": "select",
+              "selectValue": "Published"
+            },
+            {
+              "key": "Week",
+              "type": "rich_text",
+              "textContent": "={{ $json.week_label }}"
+            },
+            {
+              "key": "Total Mentions",
+              "type": "number",
+              "numberValue": "={{ $json.kpi_summary.total_mentions }}"
+            },
+            {
+              "key": "ERID Compliance %",
+              "type": "number",
+              "numberValue": "={{ $json.kpi_summary.erid_compliance_rate }}"
+            },
+            {
+              "key": "Placements",
+              "type": "number",
+              "numberValue": "={{ $json.kpi_summary.placements }}"
+            }
+          ]
+        },
+        "blockUi": {
+          "blockValues": [
+            {
+              "type": "paragraph",
+              "textContent": "={{ $json.digest_text }}"
+            }
+          ]
+        }
+      },
+      "id": "node-notion-page",
+      "name": "Notion — Create Digest Page",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2,
+      "position": [1340, 340],
+      "notes": "Creates weekly digest page in Notion PR database. Page title includes week range. Properties: Status, Total Mentions, ERID Compliance %, Placements. Body: full bilingual digest text."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SLACK_BOT_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $env.SLACK_PR_DIGEST_CHANNEL }}\",\n  \"text\": \"Weekly PR Digest — {{ $json.week_label }}\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": { \"type\": \"plain_text\", \"text\": \"PR Weekly Digest — {{ $json.week_label }}\" }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        { \"type\": \"mrkdwn\", \"text\": \"*Mentions (7d):* {{ $json.kpi_summary.total_mentions }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Positive %:* {{ $json.kpi_summary.positive_pct }}%\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Total Reach:* {{ $json.kpi_summary.total_reach }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*ERID Compliance:* {{ $json.kpi_summary.erid_compliance_rate }}%\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Pitches Sent:* {{ $json.kpi_summary.pitches_sent }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Media Placements:* {{ $json.kpi_summary.placements }}\" }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"{{ $json.compliance_alert }}\" }\n    },\n    {\n      \"type\": \"divider\"\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"{{ $json.digest_text.substring(0, 2900) }}\" }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node-slack-digest",
+      "name": "Slack — Weekly Digest Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1340, 580],
+      "notes": "Posts weekly KPI summary + AI-generated digest to Slack #pr-digest channel. KPI scorecard in fields block + compliance alert + digest text (truncated to 2900 chars for Slack limit). Full digest available in Notion."
+    }
+  ],
+  "connections": {
+    "Every Monday 09:00 MSK": {
+      "main": [[
+        {"node": "Query — Mention Stats (7d)", "type": "main", "index": 0},
+        {"node": "Query — Share of Voice", "type": "main", "index": 0},
+        {"node": "Query — ERID Compliance Rate", "type": "main", "index": 0},
+        {"node": "Query — Top Influencers (7d)", "type": "main", "index": 0},
+        {"node": "Query — Pitch Performance", "type": "main", "index": 0}
+      ]]
+    },
+    "Query — Mention Stats (7d)": {
+      "main": [[{"node": "Aggregate All KPIs", "type": "main", "index": 0}]]
+    },
+    "Query — Share of Voice": {
+      "main": [[{"node": "Aggregate All KPIs", "type": "main", "index": 0}]]
+    },
+    "Query — ERID Compliance Rate": {
+      "main": [[{"node": "Aggregate All KPIs", "type": "main", "index": 0}]]
+    },
+    "Query — Top Influencers (7d)": {
+      "main": [[{"node": "Aggregate All KPIs", "type": "main", "index": 0}]]
+    },
+    "Query — Pitch Performance": {
+      "main": [[{"node": "Aggregate All KPIs", "type": "main", "index": 0}]]
+    },
+    "Aggregate All KPIs": {
+      "main": [[{"node": "Claude Sonnet 4.6 — Generate Digest", "type": "main", "index": 0}]]
+    },
+    "Claude Sonnet 4.6 — Generate Digest": {
+      "main": [[{"node": "Prepare Notion + Slack Payloads", "type": "main", "index": 0}]]
+    },
+    "Prepare Notion + Slack Payloads": {
+      "main": [[
+        {"node": "Notion — Create Digest Page", "type": "main", "index": 0},
+        {"node": "Slack — Weekly Digest Post", "type": "main", "index": 0}
+      ]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": ["pr", "digest", "weekly", "kpi", "notion", "slack", "erid", "compliance"],
+  "notes": "PR Workflow 3: Weekly PR KPI rollup. Runs every Monday 09:00 MSK. Queries PostgreSQL for 7-day mention stats, SoV, ERID compliance rate, top influencers, pitch performance. Claude Sonnet 4.6 generates bilingual (RU+EN) executive summary. Outputs to Notion (full page) + Slack (KPI card + digest). Cost: ~$0.08/week for Claude API."
+}

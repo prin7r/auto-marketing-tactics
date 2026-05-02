@@ -1,0 +1,342 @@
+{
+  "name": "SMM — 2. Social Commerce Sync: Shopify → Instagram + TikTok + VK + WhatsApp",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shopify-product",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "shopify-webhook",
+      "name": "Webhook: Shopify Product Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 400],
+      "notes": "Shopify sends product/create, product/update, product/delete events here"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verify Shopify HMAC webhook signature\nconst crypto = require('crypto');\nconst secret = $env.SHOPIFY_WEBHOOK_SECRET;\nconst rawBody = JSON.stringify($json.body);\nconst hmac = $json.headers['x-shopify-hmac-sha256'];\nconst digest = crypto.createHmac('sha256', secret).update(rawBody).digest('base64');\nif (digest !== hmac) {\n  throw new Error('Shopify HMAC verification failed — request rejected');\n}\nconst topic = $json.headers['x-shopify-topic'] || 'products/update';\nconst product = $json.body;\nreturn [{ json: { topic, product } }];"
+      },
+      "id": "verify-shopify-hmac",
+      "name": "Verify Shopify HMAC",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 400]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.topic }}", "rightValue": "products/delete", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "delete" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.topic }}", "rightValue": "products/create", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "upsert" },
+            { "conditions": { "conditions": [{ "leftValue": "={{ $json.topic }}", "rightValue": "products/update", "operator": { "type": "string", "operation": "equals" } }] }, "renameOutput": true, "outputKey": "upsert" }
+          ]
+        },
+        "options": { "fallbackOutput": "upsert" }
+      },
+      "id": "route-event-type",
+      "name": "Route: Create / Update / Delete",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [680, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO products_catalog (shopify_id, title, description, price, compare_at_price, currency, vendor, product_type, tags, image_url, images, variants, status, shopify_handle, last_shopify_sync)\nVALUES ($1, $2, $3, $4::numeric, $5::numeric, $6, $7, $8, $9::text[], $10, $11::jsonb, $12::jsonb, $13, $14, NOW())\nON CONFLICT (shopify_id) DO UPDATE SET\n  title = EXCLUDED.title, description = EXCLUDED.description,\n  price = EXCLUDED.price, compare_at_price = EXCLUDED.compare_at_price,\n  image_url = EXCLUDED.image_url, images = EXCLUDED.images,\n  variants = EXCLUDED.variants, status = EXCLUDED.status,\n  last_shopify_sync = NOW()\nRETURNING *",
+        "additionalFields": {
+          "queryParams": "={{ [\n  String($json.product.id),\n  $json.product.title,\n  $json.product.body_html || '',\n  $json.product.variants?.[0]?.price || '0',\n  $json.product.variants?.[0]?.compare_at_price || null,\n  'RUB',\n  $json.product.vendor || '',\n  $json.product.product_type || '',\n  ($json.product.tags || '').split(',').map(t => t.trim()).filter(Boolean),\n  $json.product.images?.[0]?.src || null,\n  JSON.stringify($json.product.images || []),\n  JSON.stringify($json.product.variants || []),\n  $json.product.status || 'active',\n  $json.product.handle || ''\n] }}"
+        }
+      },
+      "id": "upsert-product-db",
+      "name": "Upsert Product in DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 300],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE products_catalog SET status = 'deleted', last_shopify_sync = NOW() WHERE shopify_id = $1 RETURNING id",
+        "additionalFields": {
+          "queryParams": "={{ [String($json.product.id)] }}"
+        }
+      },
+      "id": "delete-product-db",
+      "name": "Mark Product Deleted in DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 500],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            { "leftValue": "={{ $env.MARKET_MODE }}", "rightValue": "ru", "operator": { "type": "string", "operation": "notEquals" } },
+            { "leftValue": "={{ $json.status }}", "rightValue": "active", "operator": { "type": "string", "operation": "equals" } }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "gate-meta-enabled",
+      "name": "Gate: Meta/TikTok Enabled? (non-RF)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $env.META_CATALOG_ID }}/batch",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer {{ $env.META_BUSINESS_ACCESS_TOKEN }}" }]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "allow_upsert": true,
+          "requests": [
+            {
+              "method": "UPDATE",
+              "retailer_id": "={{ $json.shopify_id }}",
+              "data": {
+                "name": "={{ $json.title }}",
+                "description": "={{ $json.description }}",
+                "price": "={{ Math.round(parseFloat($json.price) * 100) }}",
+                "currency": "RUB",
+                "url": "=https://{{ $env.SHOPIFY_STORE_URL }}/products/{{ $json.shopify_handle }}",
+                "image_url": "={{ $json.image_url }}",
+                "availability": "in stock",
+                "condition": "new",
+                "retailer_product_group_id": "={{ $json.product_type }}"
+              }
+            }
+          ]
+        }
+      },
+      "id": "sync-meta-catalog",
+      "name": "Sync to Meta Product Catalog",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 200],
+      "notes": "Instagram Shopping — non-RF only"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            { "leftValue": "={{ $env.TIKTOK_SHOP_ENABLED }}", "rightValue": "true", "operator": { "type": "string", "operation": "equals" } }
+          ]
+        }
+      },
+      "id": "gate-tiktok-shop",
+      "name": "Gate: TikTok Shop Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1340, 350],
+      "notes": "TikTok Shop unavailable for RF-registered merchants — disabled by default"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open-api.tiktokglobalshop.com/product/202309/products",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-tts-access-token", "value": "={{ $env.TIKTOK_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "product_name": "={{ $json.title }}",
+          "description": "={{ $json.description }}",
+          "category_id": "601528",
+          "images": [{ "uri": "={{ $json.image_url }}", "use_type": "PRIMARY_IMAGE" }],
+          "skus": [
+            {
+              "seller_sku": "={{ $json.shopify_id }}-001",
+              "price": { "currency": "USD", "original_price": "={{ $json.price }}" },
+              "stock_infos": [{ "warehouse_id": "default", "available_stock": 99 }]
+            }
+          ]
+        }
+      },
+      "id": "sync-tiktok-shop",
+      "name": "Sync to TikTok Shop",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            { "leftValue": "={{ $json.status }}", "rightValue": "active", "operator": { "type": "string", "operation": "equals" } }
+          ]
+        }
+      },
+      "id": "gate-vk-active",
+      "name": "Gate: Product Active for VK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1120, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.vk.com/method/market.add",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "owner_id", "value": "=-{{ $env.VK_MARKET_OWNER_ID }}" },
+            { "name": "name", "value": "={{ $json.title.substring(0, 100) }}" },
+            { "name": "description", "value": "={{ $json.description.replace(/<[^>]*>/g, '').substring(0, 4096) }}" },
+            { "name": "price", "value": "={{ Math.round(parseFloat($json.price) * 100) }}" },
+            { "name": "main_photo_id", "value": "=0" },
+            { "name": "url", "value": "=https://{{ $env.SHOPIFY_STORE_URL }}/products/{{ $json.shopify_handle }}" },
+            { "name": "access_token", "value": "={{ $env.VK_ACCESS_TOKEN }}" },
+            { "name": "v", "value": "5.199" }
+          ]
+        }
+      },
+      "id": "sync-vk-market",
+      "name": "Sync to VK Маркет",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 500]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            { "leftValue": "={{ $json.status }}", "rightValue": "active", "operator": { "type": "string", "operation": "equals" } },
+            { "leftValue": "={{ $env.WHATSAPP_CATALOG_ID }}", "rightValue": "", "operator": { "type": "string", "operation": "notEmpty" } }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "gate-whatsapp",
+      "name": "Gate: WhatsApp Catalog Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1340, 650]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v19.0/{{ $env.WHATSAPP_CATALOG_ID }}/items",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "Bearer {{ $env.WHATSAPP_BUSINESS_TOKEN }}" }]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "retailer_id": "={{ $json.shopify_id }}",
+          "name": "={{ $json.title }}",
+          "description": "={{ $json.description.replace(/<[^>]*>/g, '').substring(0, 500) }}",
+          "price": "={{ Math.round(parseFloat($json.price) * 100) }}",
+          "currency": "RUB",
+          "url": "=https://{{ $env.SHOPIFY_STORE_URL }}/products/{{ $json.shopify_handle }}",
+          "image_url": "={{ $json.image_url }}",
+          "availability": "in stock",
+          "condition": "new"
+        }
+      },
+      "id": "sync-whatsapp-catalog",
+      "name": "Sync to WhatsApp Catalog",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 650]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE products_catalog SET\n  meta_catalog_synced_at = CASE WHEN $2 THEN NOW() ELSE meta_catalog_synced_at END,\n  tiktok_shop_synced_at = CASE WHEN $3 THEN NOW() ELSE tiktok_shop_synced_at END,\n  vk_market_synced_at = CASE WHEN $4 THEN NOW() ELSE vk_market_synced_at END,\n  whatsapp_catalog_synced_at = CASE WHEN $5 THEN NOW() ELSE whatsapp_catalog_synced_at END\nWHERE shopify_id = $1",
+        "additionalFields": {
+          "queryParams": "={{ [$('Upsert Product in DB').first().json.shopify_id, true, $env.TIKTOK_SHOP_ENABLED === 'true', true, !!$env.WHATSAPP_CATALOG_ID] }}"
+        }
+      },
+      "id": "update-sync-timestamps",
+      "name": "Update Sync Timestamps",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 450],
+      "credentials": {
+        "postgres": { "id": "smm-postgres", "name": "SMM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: true, shopify_id: $('Upsert Product in DB').first().json.shopify_id, synced_to: ['meta_catalog', 'vk_market', 'whatsapp_catalog']}) }}"
+      },
+      "id": "sync-success-response",
+      "name": "Sync Success Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2020, 450]
+    }
+  ],
+  "connections": {
+    "Webhook: Shopify Product Event": { "main": [[{ "node": "Verify Shopify HMAC", "type": "main", "index": 0 }]] },
+    "Verify Shopify HMAC": { "main": [[{ "node": "Route: Create / Update / Delete", "type": "main", "index": 0 }]] },
+    "Route: Create / Update / Delete": {
+      "upsert": [{ "node": "Upsert Product in DB", "type": "main", "index": 0 }],
+      "delete": [{ "node": "Mark Product Deleted in DB", "type": "main", "index": 0 }]
+    },
+    "Upsert Product in DB": { "main": [[{ "node": "Gate: Meta/TikTok Enabled? (non-RF)", "type": "main", "index": 0 }, { "node": "Gate: Product Active for VK?", "type": "main", "index": 0 }, { "node": "Gate: WhatsApp Catalog Enabled?", "type": "main", "index": 0 }]] },
+    "Gate: Meta/TikTok Enabled? (non-RF)": {
+      "main": [
+        [{ "node": "Sync to Meta Product Catalog", "type": "main", "index": 0 }, { "node": "Gate: TikTok Shop Enabled?", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Gate: TikTok Shop Enabled?": {
+      "main": [
+        [{ "node": "Sync to TikTok Shop", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Gate: Product Active for VK?": {
+      "main": [
+        [{ "node": "Sync to VK Маркет", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Gate: WhatsApp Catalog Enabled?": {
+      "main": [
+        [{ "node": "Sync to WhatsApp Catalog", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Sync to Meta Product Catalog": { "main": [[{ "node": "Update Sync Timestamps", "type": "main", "index": 0 }]] },
+    "Sync to TikTok Shop": { "main": [[{ "node": "Update Sync Timestamps", "type": "main", "index": 0 }]] },
+    "Sync to VK Маркет": { "main": [[{ "node": "Update Sync Timestamps", "type": "main", "index": 0 }]] },
+    "Sync to WhatsApp Catalog": { "main": [[{ "node": "Update Sync Timestamps", "type": "main", "index": 0 }]] },
+    "Update Sync Timestamps": { "main": [[{ "node": "Sync Success Response", "type": "main", "index": 0 }]] }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["smm", "social-commerce", "shopify", "vk-market", "instagram-shopping", "tiktok-shop"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

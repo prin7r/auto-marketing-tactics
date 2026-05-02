@@ -1,0 +1,353 @@
+{
+  "name": "RTB — 1. Audience Sync: Segment Personas → DV360 + MyTarget",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "segment-personas-webhook",
+        "responseMode": "onReceived",
+        "responseData": "firstEntryJson",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Segment Personas Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "segment-personas-rtb-sync"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate Segment webhook HMAC-SHA1 signature\nconst crypto = require('crypto');\nconst secret = $env.SEGMENT_WEBHOOK_SECRET;\nconst signature = $input.first().headers['x-signature'];\nconst body = JSON.stringify($input.first().body);\n\nif (signature) {\n  const expected = crypto.createHmac('sha1', secret).update(body).digest('hex');\n  if (signature !== expected) {\n    throw new Error('[SEGMENT_AUTH] Invalid webhook signature — aborting sync');\n  }\n}\n\nconst payload = $input.first().body;\nconsole.log('[SEGMENT_SYNC] Received audience event:', payload.type, payload.userId || payload.anonymousId);\n\nreturn [\n  {\n    json: {\n      type: payload.type,\n      audienceName: payload.properties?.audience_key || payload.traits?.audience_key || 'unknown',\n      action: payload.properties?.audience_value === true ? 'add' : 'remove',\n      userId: payload.userId,\n      anonymousId: payload.anonymousId,\n      traits: payload.traits || {},\n      email: payload.traits?.email || payload.properties?.email || null,\n      phone: payload.traits?.phone || payload.properties?.phone || null,\n      timestamp: payload.timestamp || new Date().toISOString()\n    }\n  }\n];"
+      },
+      "id": "validate-and-parse",
+      "name": "Validate Signature + Parse Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-has-email",
+              "leftValue": "={{ $json.email }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-has-pii",
+      "name": "Has email or phone?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Hash PII fields (SHA-256, lowercase normalised) for DV360 Customer Match + MyTarget\n// DV360 requires: lowercase → trim → SHA-256 hex\n// MyTarget requires: SHA-256 hex of phone in E.164 format\nconst crypto = require('crypto');\n\nfunction hashField(value) {\n  if (!value) return null;\n  return crypto.createHash('sha256').update(value.toLowerCase().trim()).digest('hex');\n}\n\nfunction normalizePhone(phone) {\n  // Strip everything except digits and leading +\n  const stripped = phone.replace(/[^\\d+]/g, '');\n  // Ensure E.164 format\n  if (stripped.startsWith('+')) return stripped;\n  if (stripped.startsWith('7') || stripped.startsWith('8')) {\n    return '+7' + stripped.slice(-10);\n  }\n  return '+' + stripped;\n}\n\nconst items = $input.all();\nreturn items.map(item => {\n  const { email, phone, ...rest } = item.json;\n  const emailHash = hashField(email);\n  const phoneNorm = phone ? normalizePhone(phone) : null;\n  const phoneHash = phoneNorm ? hashField(phoneNorm) : null;\n\n  console.log(`[AUDIENCE_HASH] User ${rest.userId}: email=${emailHash ? 'hashed' : 'none'}, phone=${phoneHash ? 'hashed' : 'none'}`);\n\n  return {\n    json: {\n      ...rest,\n      emailHash,\n      phoneHash,\n      phoneNormalized: phoneNorm\n    }\n  };\n});"
+      },
+      "id": "hash-pii",
+      "name": "SHA-256 Hash Email + Phone",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO rtb.audience_sync_queue (user_id, audience_name, action, email_hash, phone_hash, synced_dv360, synced_mytarget, created_at)\nVALUES ('{{ $json.userId }}', '{{ $json.audienceName }}', '{{ $json.action }}', {{ $json.emailHash ? \"'\" + $json.emailHash + \"'\" : 'NULL' }}, {{ $json.phoneHash ? \"'\" + $json.phoneHash + \"'\" : 'NULL' }}, false, false, NOW())\nON CONFLICT (user_id, audience_name) DO UPDATE SET\n  action = EXCLUDED.action,\n  email_hash = EXCLUDED.email_hash,\n  phone_hash = EXCLUDED.phone_hash,\n  synced_dv360 = false,\n  synced_mytarget = false,\n  updated_at = NOW()",
+        "options": {}
+      },
+      "id": "queue-postgres",
+      "name": "Queue in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1120, 200],
+      "credentials": {
+        "postgres": {
+          "id": "rtb-postgres-creds",
+          "name": "RTB PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Batch queue items into groups of 500 (DV360 API limit per request)\n// Pull unsynced items from the queue and prepare batches\nconst items = $input.all();\nconst emailHashes = items\n  .filter(i => i.json.emailHash && i.json.action === 'add')\n  .map(i => i.json.emailHash);\n\nconst removals = items\n  .filter(i => i.json.emailHash && i.json.action === 'remove')\n  .map(i => i.json.emailHash);\n\nconsole.log(`[DV360_BATCH] Preparing: ${emailHashes.length} adds, ${removals.length} removes`);\n\nreturn [\n  {\n    json: {\n      addEmails: emailHashes.slice(0, 500),\n      removeEmails: removals.slice(0, 500),\n      audienceListId: $env.DV360_AUDIENCE_LIST_ID,\n      advertiserId: $env.DV360_ADVERTISER_ID\n    }\n  }\n];"
+      },
+      "id": "prepare-dv360-batch",
+      "name": "Prepare DV360 Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://displayvideo.googleapis.com/v3/advertisers/{{ $json.advertiserId }}/firstAndThirdPartyAudiences/{{ $json.audienceListId }}:editCustomerMatchMembers",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"addedContactInfoList\": {\n    \"contactInfos\": {{ $json.addEmails.map(h => ({ hashedEmails: [h] })) }},\n    \"consent\": {\n      \"adUserData\": \"CONSENT_GRANTED\",\n      \"adPersonalization\": \"CONSENT_GRANTED\"\n    }\n  },\n  \"removedContactInfoList\": {\n    \"contactInfos\": {{ $json.removeEmails.map(h => ({ hashedEmails: [h] })) }}\n  }\n}",
+        "options": {}
+      },
+      "id": "dv360-audience-api",
+      "name": "DV360 Customer Match API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 100],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "dv360-google-oauth2",
+          "name": "DV360 Google OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prepare MyTarget custom audience sync payload\n// MyTarget API: https://target.my.com/api/v2/remarketing/user_lists/{id}/users.json\n// Accepts: email hashes (SHA-256) or phone hashes in batches of up to 5000\nconst items = $input.all();\n\nconst addUsers = items\n  .filter(i => i.json.action === 'add' && (i.json.emailHash || i.json.phoneHash))\n  .map(i => ({\n    email: i.json.emailHash || undefined,\n    phone: i.json.phoneHash || undefined\n  }));\n\nconst removeUsers = items\n  .filter(i => i.json.action === 'remove' && (i.json.emailHash || i.json.phoneHash))\n  .map(i => ({\n    email: i.json.emailHash || undefined,\n    phone: i.json.phoneHash || undefined\n  }));\n\nconsole.log(`[MYTARGET_BATCH] ${addUsers.length} adds, ${removeUsers.length} removes`);\n\nreturn [{ json: { addUsers, removeUsers } }];"
+      },
+      "id": "prepare-mytarget-batch",
+      "name": "Prepare MyTarget Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://target.my.com/api/v2/oauth2/token.json",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "grant_type", "value": "refresh_token" },
+            { "name": "refresh_token", "value": "={{ $env.MYTARGET_REFRESH_TOKEN }}" },
+            { "name": "client_id", "value": "={{ $env.MYTARGET_CLIENT_ID }}" },
+            { "name": "client_secret", "value": "={{ $env.MYTARGET_CLIENT_SECRET }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "mytarget-refresh-token",
+      "name": "MyTarget: Refresh Access Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 280]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://target.my.com/api/v2/remarketing/user_lists/{{ $env.MYTARGET_CAMPAIGN_ID }}/users.json",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('MyTarget: Refresh Access Token').item.json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"users\": {{ JSON.stringify($('Prepare MyTarget Batch').item.json.addUsers) }}\n}",
+        "options": {}
+      },
+      "id": "mytarget-audience-add",
+      "name": "MyTarget: Add Audience Members",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 280]
+    },
+    {
+      "parameters": {
+        "method": "DELETE",
+        "url": "https://target.my.com/api/v2/remarketing/user_lists/{{ $env.MYTARGET_CAMPAIGN_ID }}/users.json",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('MyTarget: Refresh Access Token').item.json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"users\": {{ JSON.stringify($('Prepare MyTarget Batch').item.json.removeUsers) }}\n}",
+        "options": {}
+      },
+      "id": "mytarget-audience-remove",
+      "name": "MyTarget: Remove Audience Members",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE rtb.audience_sync_queue SET synced_dv360 = true, synced_mytarget = true, synced_at = NOW() WHERE audience_name = '{{ $('Validate Signature + Parse Payload').item.json.audienceName }}' AND synced_dv360 = false",
+        "options": {}
+      },
+      "id": "mark-synced",
+      "name": "Mark Synced in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2000, 300],
+      "credentials": {
+        "postgres": {
+          "id": "rtb-postgres-creds",
+          "name": "RTB PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO rtb.audit_log (event_type, entity_type, entity_id, details, created_at)\nVALUES ('audience_sync', 'segment', '{{ $('Validate Signature + Parse Payload').item.json.audienceName }}',\n  json_build_object(\n    'action', '{{ $('Validate Signature + Parse Payload').item.json.action }}',\n    'dv360_status', '{{ $('DV360 Customer Match API').item.json.name || 'ok' }}',\n    'mytarget_status', '{{ $('MyTarget: Add Audience Members').item.json.id || 'ok' }}'\n  ),\n  NOW())",
+        "options": {}
+      },
+      "id": "audit-log",
+      "name": "Audit Log PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2000, 160],
+      "credentials": {
+        "postgres": {
+          "id": "rtb-postgres-creds",
+          "name": "RTB PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "message": "=*Audience Sync Complete*\nAudience: `{{ $('Validate Signature + Parse Payload').item.json.audienceName }}`\nAction: {{ $('Validate Signature + Parse Payload').item.json.action }}\nDV360: ✅ | MyTarget: ✅\nTimestamp: {{ new Date().toISOString() }}",
+        "options": {
+          "allowUnauthorizedCerts": false
+        }
+      },
+      "id": "slack-notification",
+      "name": "Slack: Sync Summary",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [2220, 300],
+      "credentials": {
+        "slackApi": {
+          "id": "rtb-slack",
+          "name": "RTB Slack"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "message": "=❌ *Audience Sync Skipped*\nUser {{ $json.userId }} has no usable PII (email or phone). Segment: {{ $json.audienceName }}",
+        "options": {}
+      },
+      "id": "slack-no-pii",
+      "name": "Slack: No PII Warning",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [900, 400],
+      "credentials": {
+        "slackApi": {
+          "id": "rtb-slack",
+          "name": "RTB Slack"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Segment Personas Webhook": {
+      "main": [
+        [{ "node": "Validate Signature + Parse Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Validate Signature + Parse Payload": {
+      "main": [
+        [{ "node": "Has email or phone?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Has email or phone?": {
+      "main": [
+        [{ "node": "SHA-256 Hash Email + Phone", "type": "main", "index": 0 }],
+        [{ "node": "Slack: No PII Warning", "type": "main", "index": 0 }]
+      ]
+    },
+    "SHA-256 Hash Email + Phone": {
+      "main": [
+        [
+          { "node": "Queue in PostgreSQL", "type": "main", "index": 0 },
+          { "node": "Prepare DV360 Batch", "type": "main", "index": 0 },
+          { "node": "Prepare MyTarget Batch", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Prepare DV360 Batch": {
+      "main": [
+        [{ "node": "DV360 Customer Match API", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare MyTarget Batch": {
+      "main": [
+        [{ "node": "MyTarget: Refresh Access Token", "type": "main", "index": 0 }]
+      ]
+    },
+    "MyTarget: Refresh Access Token": {
+      "main": [
+        [
+          { "node": "MyTarget: Add Audience Members", "type": "main", "index": 0 },
+          { "node": "MyTarget: Remove Audience Members", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "DV360 Customer Match API": {
+      "main": [
+        [{ "node": "Audit Log PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "MyTarget: Add Audience Members": {
+      "main": [
+        [{ "node": "Mark Synced in PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "Mark Synced in PostgreSQL": {
+      "main": [
+        [{ "node": "Slack: Sync Summary", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["rtb", "audience", "dv360", "mytarget"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

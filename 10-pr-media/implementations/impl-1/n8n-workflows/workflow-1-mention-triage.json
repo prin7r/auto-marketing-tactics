@@ -1,0 +1,383 @@
+{
+  "name": "PR-01: Mention Triage — Sentiment → CRM/Pager",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "brand-mention",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Brand Mention Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 320],
+      "webhookId": "brand-mention-webhook-001",
+      "notes": "Receives POST from Brand24, Awario, or Mention.com. Configure webhook URL in each monitoring tool's notification settings. Expected payload: {id, text, url, source, author, reach, sentiment_raw, published_at}"
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "mention_id",
+              "value": "={{ $json.id || $json.mention_id || $json.alert_id }}"
+            },
+            {
+              "name": "mention_text",
+              "value": "={{ $json.text || $json.content || $json.snippet }}"
+            },
+            {
+              "name": "mention_url",
+              "value": "={{ $json.url || $json.link || $json.permalink }}"
+            },
+            {
+              "name": "source",
+              "value": "={{ $json.source || $json.platform || $json.channel }}"
+            },
+            {
+              "name": "author",
+              "value": "={{ $json.author || $json.author_name || $json.username || 'unknown' }}"
+            },
+            {
+              "name": "reach",
+              "value": "={{ $json.reach || $json.followers || $json.audience_size || 0 }}"
+            },
+            {
+              "name": "published_at",
+              "value": "={{ $json.published_at || $json.created_at || $now }}"
+            },
+            {
+              "name": "raw_sentiment",
+              "value": "={{ $json.sentiment || $json.sentiment_label || 'unknown' }}"
+            },
+            {
+              "name": "source_tool",
+              "value": "={{ $json._source_tool || 'brand24' }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-normalize",
+      "name": "Normalize Mention Payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [460, 320],
+      "notes": "Normalizes payloads from Brand24, Awario, and Mention.com into a unified schema. Each tool has slightly different field names."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.mention_text }}",
+              "operation": "isNotEmpty"
+            }
+          ],
+          "number": [
+            {
+              "value1": "={{ $json.mention_text.length }}",
+              "operation": "largerEqual",
+              "value2": 10
+            }
+          ]
+        }
+      },
+      "id": "node-filter-empty",
+      "name": "Filter Empty Mentions",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 1,
+      "position": [680, 320],
+      "notes": "Drop mentions with no text content (empty alerts, system events). Must have at least 10 chars to be worth classifying."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": []
+        },
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-haiku-4-5\",\n  \"max_tokens\": 256,\n  \"system\": \"You are a PR analyst for a B2B technology company. Analyze the given media mention and return ONLY valid JSON, no markdown, no explanation.\\n\\nRequired JSON format:\\n{\\n  \\\"sentiment\\\": \\\"positive|neutral|negative|crisis\\\",\\n  \\\"topic\\\": \\\"product|executive|partner|competitor|general|funding|legal\\\",\\n  \\\"urgency\\\": \\\"low|medium|high|critical\\\",\\n  \\\"requires_response\\\": true|false,\\n  \\\"suggested_response_type\\\": \\\"none|thank|clarify|rebut|escalate\\\",\\n  \\\"key_entities\\\": [\\\"entity1\\\", \\\"entity2\\\"],\\n  \\\"language\\\": \\\"ru|en|other\\\",\\n  \\\"reasoning\\\": \\\"one sentence explanation\\\"\\n}\\n\\nSentiment scale:\\n- positive: favorable coverage, product praise, partnership announcement\\n- neutral: factual mention, industry news, non-editorial reference\\n- negative: criticism, complaint, negative comparison, product fault\\n- crisis: legal threat, executive scandal, data breach, mass complaint, viral negative\\n\\nUrgency scale:\\n- low: informational, <1K reach\\n- medium: opinion piece, 1K-50K reach, or negative with limited spread\\n- high: negative with >50K reach or journalist investigation\\n- critical: crisis-level, going viral, legal/regulatory mention\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Mention source: {{ $json.source }}\\nAuthor: {{ $json.author }}\\nReach/followers: {{ $json.reach }}\\nURL: {{ $json.mention_url }}\\n\\nMention text:\\n{{ $json.mention_text }}\"\n    }\n  ]\n}",
+        "options": {
+          "timeout": 15000,
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-claude-classify",
+      "name": "Claude Haiku 4.5 — Classify Mention",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [900, 320],
+      "notes": "Calls Claude claude-haiku-4-5 for sentiment + topic + urgency classification. Uses structured JSON output for reliable downstream routing. Cost: ~$0.0003 per mention. For 10K mentions/month = $3/month."
+    },
+    {
+      "parameters": {
+        "jsCode": "const response = $input.first().json;\nconst content = response.content[0].text;\n\nlet classification;\ntry {\n  classification = JSON.parse(content);\n} catch (e) {\n  // Fallback if Claude returns markdown-wrapped JSON\n  const match = content.match(/\\{[\\s\\S]*\\}/);\n  if (match) {\n    classification = JSON.parse(match[0]);\n  } else {\n    classification = {\n      sentiment: 'neutral',\n      topic: 'general',\n      urgency: 'low',\n      requires_response: false,\n      suggested_response_type: 'none',\n      key_entities: [],\n      language: 'en',\n      reasoning: 'Classification failed — defaulting to neutral'\n    };\n  }\n}\n\nconst mention = $('Normalize Mention Payload').first().json;\n\nreturn [{\n  json: {\n    ...mention,\n    classification,\n    classified_at: new Date().toISOString(),\n    model_used: 'claude-haiku-4-5'\n  }\n}];"
+      },
+      "id": "node-parse-classification",
+      "name": "Parse Classification JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 320],
+      "notes": "Parses Claude's JSON response. Includes robust fallback for edge cases where JSON might be wrapped in markdown code blocks. Merges classification with original mention data."
+    },
+    {
+      "parameters": {
+        "rules": {
+          "rules": [
+            {
+              "value1": "={{ $json.classification.urgency }}",
+              "value2": "critical",
+              "output": 0
+            },
+            {
+              "value1": "={{ $json.classification.sentiment }}",
+              "value2": "crisis",
+              "output": 0
+            },
+            {
+              "value1": "={{ $json.classification.sentiment }}",
+              "value2": "negative",
+              "output": 1
+            },
+            {
+              "value1": "={{ $json.classification.sentiment }}",
+              "value2": "positive",
+              "output": 2
+            }
+          ],
+          "fallbackOutput": 3
+        },
+        "options": {}
+      },
+      "id": "node-route-by-sentiment",
+      "name": "Route by Sentiment + Urgency",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 2,
+      "position": [1340, 320],
+      "notes": "Routes mentions to 4 paths: 0=CRISIS (PagerDuty + HubSpot + Slack #crisis), 1=NEGATIVE (HubSpot ticket + Slack #pr-alerts), 2=POSITIVE (log to DB), 3=NEUTRAL (discard or log quietly)"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://events.pagerduty.com/v2/enqueue",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"routing_key\": \"{{ $env.PAGERDUTY_INTEGRATION_KEY }}\",\n  \"event_action\": \"trigger\",\n  \"payload\": {\n    \"summary\": \"[PR CRISIS] {{ $json.classification.topic | upper }} mention — {{ $json.source }} — reach: {{ $json.reach }}\",\n    \"severity\": \"critical\",\n    \"source\": \"pr-monitoring-stack\",\n    \"timestamp\": \"{{ $json.classified_at }}\",\n    \"custom_details\": {\n      \"mention_url\": \"{{ $json.mention_url }}\",\n      \"author\": \"{{ $json.author }}\",\n      \"reach\": \"{{ $json.reach }}\",\n      \"sentiment\": \"{{ $json.classification.sentiment }}\",\n      \"urgency\": \"{{ $json.classification.urgency }}\",\n      \"topic\": \"{{ $json.classification.topic }}\",\n      \"reasoning\": \"{{ $json.classification.reasoning }}\",\n      \"suggested_action\": \"{{ $json.classification.suggested_response_type }}\",\n      \"language\": \"{{ $json.classification.language }}\",\n      \"snippet\": \"{{ $json.mention_text.substring(0, 300) }}\"\n    }\n  },\n  \"links\": [\n    {\n      \"href\": \"{{ $json.mention_url }}\",\n      \"text\": \"View original mention\"\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node-pagerduty-crisis",
+      "name": "PagerDuty — Crisis Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1560, 180],
+      "notes": "Fires PagerDuty critical alert for crisis-level mentions. Configure PAGERDUTY_INTEGRATION_KEY in .env. On-call PR manager gets paged within 1 minute."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tickets",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.HUBSPOT_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"subject\": \"[PR {{ $json.classification.urgency | upper }}] {{ $json.classification.sentiment | upper }} mention — {{ $json.source }}\",\n    \"content\": \"Mention URL: {{ $json.mention_url }}\\n\\nAuthor: {{ $json.author }}\\nReach: {{ $json.reach }}\\nSource: {{ $json.source }}\\nLanguage: {{ $json.classification.language }}\\n\\nTopic: {{ $json.classification.topic }}\\nUrgency: {{ $json.classification.urgency }}\\nSuggested action: {{ $json.classification.suggested_response_type }}\\n\\nReasoning: {{ $json.classification.reasoning }}\\n\\nSnippet:\\n{{ $json.mention_text.substring(0, 500) }}\",\n    \"hs_pipeline\": \"{{ $env.HUBSPOT_PR_PIPELINE_ID }}\",\n    \"hs_pipeline_stage\": \"1\",\n    \"hs_ticket_priority\": \"={{ $json.classification.urgency === 'critical' ? 'HIGH' : $json.classification.urgency === 'high' ? 'MEDIUM' : 'LOW' }}\",\n    \"mention_url\": \"{{ $json.mention_url }}\",\n    \"mention_source\": \"{{ $json.source }}\",\n    \"mention_sentiment\": \"{{ $json.classification.sentiment }}\",\n    \"mention_reach\": \"{{ $json.reach }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "node-hubspot-ticket-crisis",
+      "name": "HubSpot — Crisis Ticket",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1560, 300],
+      "notes": "Creates HIGH priority HubSpot ticket for crisis mentions. Ticket appears in PR pipeline for immediate assignment. Includes full mention context + classification reasoning."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SLACK_BOT_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $env.SLACK_CRISIS_CHANNEL }}\",\n  \"text\": \":rotating_light: *CRISIS MENTION DETECTED*\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": { \"type\": \"plain_text\", \"text\": \":rotating_light: PR CRISIS — Immediate Action Required\" }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        { \"type\": \"mrkdwn\", \"text\": \"*Source:* {{ $json.source }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Urgency:* {{ $json.classification.urgency | upper }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Author:* {{ $json.author }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Reach:* {{ $json.reach }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Topic:* {{ $json.classification.topic }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Language:* {{ $json.classification.language }}\" }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*AI Reasoning:* {{ $json.classification.reasoning }}\" }\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"*Snippet:* {{ $json.mention_text.substring(0, 280) }}...\" }\n    },\n    {\n      \"type\": \"actions\",\n      \"elements\": [\n        { \"type\": \"button\", \"text\": { \"type\": \"plain_text\", \"text\": \"View Mention\" }, \"url\": \"{{ $json.mention_url }}\", \"style\": \"danger\" }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node-slack-crisis",
+      "name": "Slack #crisis — Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1560, 420],
+      "notes": "Posts rich Slack block message to #crisis channel. Includes Source, Author, Reach, Topic, AI reasoning, and direct link to the mention. Full team visibility in <30 seconds."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tickets",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.HUBSPOT_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"subject\": \"[PR NEGATIVE] {{ $json.classification.topic }} mention — {{ $json.source }}\",\n    \"content\": \"Mention URL: {{ $json.mention_url }}\\n\\nAuthor: {{ $json.author }}\\nReach: {{ $json.reach }}\\nSource: {{ $json.source }}\\nLanguage: {{ $json.classification.language }}\\n\\nTopic: {{ $json.classification.topic }}\\nUrgency: {{ $json.classification.urgency }}\\nSuggested action: {{ $json.classification.suggested_response_type }}\\n\\nReasoning: {{ $json.classification.reasoning }}\\n\\nSnippet:\\n{{ $json.mention_text.substring(0, 500) }}\",\n    \"hs_pipeline\": \"{{ $env.HUBSPOT_PR_PIPELINE_ID }}\",\n    \"hs_pipeline_stage\": \"1\",\n    \"hs_ticket_priority\": \"={{ $json.classification.urgency === 'high' ? 'MEDIUM' : 'LOW' }}\",\n    \"mention_url\": \"{{ $json.mention_url }}\",\n    \"mention_source\": \"{{ $json.source }}\",\n    \"mention_sentiment\": \"{{ $json.classification.sentiment }}\",\n    \"mention_reach\": \"{{ $json.reach }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "node-hubspot-ticket-negative",
+      "name": "HubSpot — Negative Ticket",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1560, 560],
+      "notes": "Creates MEDIUM/LOW priority HubSpot ticket for negative (non-crisis) mentions. PR manager handles during business hours. Same pipeline as crisis tickets but lower priority."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.SLACK_BOT_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $env.SLACK_PR_ALERTS_CHANNEL }}\",\n  \"text\": \":warning: Negative mention — {{ $json.source }}\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        { \"type\": \"mrkdwn\", \"text\": \"*Source:* {{ $json.source }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Urgency:* {{ $json.classification.urgency }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Author:* {{ $json.author }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Reach:* {{ $json.reach }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Topic:* {{ $json.classification.topic }}\" },\n        { \"type\": \"mrkdwn\", \"text\": \"*Action:* {{ $json.classification.suggested_response_type }}\" }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": { \"type\": \"mrkdwn\", \"text\": \"{{ $json.mention_text.substring(0, 200) }}\" }\n    },\n    {\n      \"type\": \"actions\",\n      \"elements\": [\n        { \"type\": \"button\", \"text\": { \"type\": \"plain_text\", \"text\": \"View Mention\" }, \"url\": \"{{ $json.mention_url }}\" }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node-slack-negative",
+      "name": "Slack #pr-alerts — Negative",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1560, 680],
+      "notes": "Posts negative mention alert to #pr-alerts Slack channel. Business-hours review, not critical. Reach + Topic + Suggested action visible at a glance."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://postgres:5432",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}"
+      },
+      "id": "node-log-positive",
+      "name": "Log Positive to DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1560, 820],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO mentions (external_id, mention_text, mention_url, source, author, reach, sentiment, topic, urgency, requires_response, language, model_used, classified_at, raw_payload) VALUES ('{{ $json.mention_id }}', '{{ $json.mention_text.replace(/'/g, \"''\") }}', '{{ $json.mention_url }}', '{{ $json.source }}', '{{ $json.author }}', {{ $json.reach }}, '{{ $json.classification.sentiment }}', '{{ $json.classification.topic }}', '{{ $json.classification.urgency }}', {{ $json.classification.requires_response }}, '{{ $json.classification.language }}', '{{ $json.model_used }}', '{{ $json.classified_at }}', '{{ JSON.stringify($json).replace(/'/g, \"''\") }}') ON CONFLICT (external_id) DO NOTHING;"
+      },
+      "notes": "Logs positive mentions to PostgreSQL for weekly digest aggregation. Does not alert — positive coverage is tracked for SoV and share-of-sentiment reports."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO mentions (external_id, mention_text, mention_url, source, author, reach, sentiment, topic, urgency, requires_response, language, model_used, classified_at) VALUES ('{{ $json.mention_id }}', '{{ $json.mention_text.replace(/'/g, \"''\") }}', '{{ $json.mention_url }}', '{{ $json.source }}', '{{ $json.author }}', {{ $json.reach }}, '{{ $json.classification.sentiment }}', '{{ $json.classification.topic }}', '{{ $json.classification.urgency }}', false, '{{ $json.classification.language }}', '{{ $json.model_used }}', '{{ $json.classified_at }}') ON CONFLICT (external_id) DO NOTHING;"
+      },
+      "id": "node-log-neutral",
+      "name": "Log Neutral to DB (Quiet)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1560, 960],
+      "notes": "Silently logs neutral mentions to DB. No alerts, no tickets. Used for SoV totals and sentiment trend in weekly digest. These are majority of daily mentions."
+    }
+  ],
+  "connections": {
+    "Brand Mention Webhook": {
+      "main": [[{"node": "Normalize Mention Payload", "type": "main", "index": 0}]]
+    },
+    "Normalize Mention Payload": {
+      "main": [[{"node": "Filter Empty Mentions", "type": "main", "index": 0}]]
+    },
+    "Filter Empty Mentions": {
+      "main": [[{"node": "Claude Haiku 4.5 — Classify Mention", "type": "main", "index": 0}]]
+    },
+    "Claude Haiku 4.5 — Classify Mention": {
+      "main": [[{"node": "Parse Classification JSON", "type": "main", "index": 0}]]
+    },
+    "Parse Classification JSON": {
+      "main": [[{"node": "Route by Sentiment + Urgency", "type": "main", "index": 0}]]
+    },
+    "Route by Sentiment + Urgency": {
+      "main": [
+        [
+          {"node": "PagerDuty — Crisis Alert", "type": "main", "index": 0},
+          {"node": "HubSpot — Crisis Ticket", "type": "main", "index": 0},
+          {"node": "Slack #crisis — Alert", "type": "main", "index": 0}
+        ],
+        [
+          {"node": "HubSpot — Negative Ticket", "type": "main", "index": 0},
+          {"node": "Slack #pr-alerts — Negative", "type": "main", "index": 0}
+        ],
+        [{"node": "Log Positive to DB", "type": "main", "index": 0}],
+        [{"node": "Log Neutral to DB (Quiet)", "type": "main", "index": 0}]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "pr-impl-1"
+  },
+  "tags": ["pr", "monitoring", "sentiment", "brand24", "hubspot", "crisis"],
+  "notes": "PR Workflow 1: Real-time brand mention triage. Processes Brand24/Awario/Mention.com webhooks → Claude Haiku 4.5 classification → routes negative/crisis to HubSpot + Slack + PagerDuty. Target SLA: crisis mention → on-call page in <2 minutes. Cost: $0.0003/mention (Claude API)."
+}

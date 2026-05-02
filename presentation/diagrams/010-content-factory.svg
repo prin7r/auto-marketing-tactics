@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.4"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#ea580c"/>
+    </marker>
+    <marker id="arr-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- cat08 Content Factory — top center -->
+  <rect x="400" y="90" width="300" height="90" rx="14" fill="#ea580c" opacity="0.12" stroke="#ea580c" stroke-width="2"/>
+  <text x="550" y="116" fill="#ea580c" font-size="13" font-weight="700" text-anchor="middle">cat08 CONTENT FACTORY</text>
+  <text x="550" y="133" fill="#0f172a" font-size="10" font-weight="600" text-anchor="middle">Claude Sonnet 4.6 · uniqueness check · repurposer</text>
+  <!-- Process steps inside cat08 -->
+  <rect x="416" y="143" width="60" height="22" rx="4" fill="#ea580c" opacity="0.2" stroke="#ea580c" stroke-width="1"/>
+  <text x="446" y="158" fill="#ea580c" font-size="9" font-weight="700" text-anchor="middle">brief</text>
+  <line x1="476" y1="154" x2="500" y2="154" stroke="#ea580c" stroke-width="1" marker-end="url(#arr-o)"/>
+  <rect x="506" y="143" width="68" height="22" rx="4" fill="#ea580c" opacity="0.2" stroke="#ea580c" stroke-width="1"/>
+  <text x="540" y="158" fill="#ea580c" font-size="9" font-weight="700" text-anchor="middle">draft AI</text>
+  <line x1="574" y1="154" x2="598" y2="154" stroke="#ea580c" stroke-width="1" marker-end="url(#arr-o)"/>
+  <rect x="604" y="143" width="80" height="22" rx="4" fill="#ea580c" opacity="0.2" stroke="#ea580c" stroke-width="1"/>
+  <text x="644" y="158" fill="#ea580c" font-size="9" font-weight="700" text-anchor="middle">unique check</text>
+
+  <!-- 4 distribution channels -->
+  <!-- Channel A: cat12 Thought Leadership -->
+  <rect x="80" y="260" width="180" height="100" rx="10" fill="#d97706" opacity="0.1" stroke="#d97706" stroke-width="1.5"/>
+  <text x="170" y="285" fill="#d97706" font-size="12" font-weight="700" text-anchor="middle">cat12</text>
+  <text x="170" y="302" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Thought Leadership</text>
+  <text x="170" y="320" fill="#64748b" font-size="9" text-anchor="middle">long-form articles</text>
+  <text x="170" y="334" fill="#64748b" font-size="9" text-anchor="middle">research-backed posts</text>
+  <text x="170" y="348" fill="#64748b" font-size="9" text-anchor="middle">SEO backlinks</text>
+
+  <!-- Channel B: cat13 SMM -->
+  <rect x="300" y="260" width="180" height="100" rx="10" fill="#0891b2" opacity="0.1" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="390" y="285" fill="#0891b2" font-size="12" font-weight="700" text-anchor="middle">cat13</text>
+  <text x="390" y="302" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">SMM</text>
+  <text x="390" y="320" fill="#64748b" font-size="9" text-anchor="middle">repurposed snippets</text>
+  <text x="390" y="334" fill="#64748b" font-size="9" text-anchor="middle">visual content</text>
+  <text x="390" y="348" fill="#64748b" font-size="9" text-anchor="middle">scheduled posting</text>
+
+  <!-- Channel C: cat09 Email -->
+  <rect x="620" y="260" width="180" height="100" rx="10" fill="#7c3aed" opacity="0.1" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="710" y="285" fill="#7c3aed" font-size="12" font-weight="700" text-anchor="middle">cat09</text>
+  <text x="710" y="302" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Email</text>
+  <text x="710" y="320" fill="#64748b" font-size="9" text-anchor="middle">newsletter sequences</text>
+  <text x="710" y="334" fill="#64748b" font-size="9" text-anchor="middle">nurture drips</text>
+  <text x="710" y="348" fill="#64748b" font-size="9" text-anchor="middle">personalized sends</text>
+
+  <!-- Channel D: cat15 Reputation -->
+  <rect x="840" y="260" width="180" height="100" rx="10" fill="#059669" opacity="0.1" stroke="#059669" stroke-width="1.5"/>
+  <text x="930" y="285" fill="#059669" font-size="12" font-weight="700" text-anchor="middle">cat15</text>
+  <text x="930" y="302" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Reputation</text>
+  <text x="930" y="320" fill="#64748b" font-size="9" text-anchor="middle">review site mgmt</text>
+  <text x="930" y="334" fill="#64748b" font-size="9" text-anchor="middle">testimonials</text>
+  <text x="930" y="348" fill="#64748b" font-size="9" text-anchor="middle">ratings monitoring</text>
+
+  <!-- Arrows from cat08 to each channel -->
+  <!-- to cat12 -->
+  <path d="M 440 185 L 170 252" fill="none" stroke="#ea580c" stroke-width="1.5" marker-end="url(#arr-o)"/>
+  <text x="305" y="215" fill="#ea580c" font-size="9">thought leadership</text>
+  <!-- to cat13 -->
+  <path d="M 500 185 L 390 252" fill="none" stroke="#0891b2" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="460" y="218" fill="#0891b2" font-size="9">social</text>
+  <!-- to cat09 -->
+  <path d="M 560 185 L 710 252" fill="none" stroke="#7c3aed" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="640" y="218" fill="#7c3aed" font-size="9">email</text>
+  <!-- to cat15 -->
+  <path d="M 620 185 L 930 252" fill="none" stroke="#059669" stroke-width="1.5" marker-end="url(#arr-g)"/>
+  <text x="795" y="215" fill="#059669" font-size="9">reputation</text>
+
+  <!-- UGC feedback loop -->
+  <path d="M 150 365 L 150 450 Q 150 490 300 490 Q 550 490 550 490 Q 750 490 900 490 Q 950 490 950 430 L 950 400" fill="none" stroke="#64748b" stroke-width="1.5" stroke-dasharray="7 4" marker-end="url(#arr-d)"/>
+  <text x="550" y="508" fill="#64748b" font-size="10" text-anchor="middle" font-style="italic">UGC feedback loop: reviews → sentiment → topic adjustment → new brief</text>
+
+  <!-- UGC feedback box -->
+  <rect x="60" y="430" width="250" height="90" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="185" y="452" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">UGC Feedback Cycle</text>
+  <text x="76" y="474" fill="#475569" font-size="9.5">reviews &amp; social mentions</text>
+  <text x="76" y="490" fill="#475569" font-size="9.5">↓ sentiment classifier (RU + EN)</text>
+  <text x="76" y="506" fill="#475569" font-size="9.5">→ topic adjustment signal</text>
+  <text x="76" y="522" fill="#64748b" font-size="9">→ new content brief → cat08</text>
+
+  <!-- Sentiment module callout -->
+  <rect x="820" y="430" width="220" height="90" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="930" y="452" fill="#0f172a" font-size="11" font-weight="700" text-anchor="middle">Sentiment Classifier</text>
+  <text x="836" y="474" fill="#475569" font-size="9.5">Shared module · cats 10, 13, 15</text>
+  <text x="836" y="490" fill="#475569" font-size="9.5">RU + EN dual-language</text>
+  <text x="836" y="506" fill="#475569" font-size="9.5">positive / neutral / negative</text>
+  <text x="836" y="522" fill="#64748b" font-size="9">DRY · not replicated per category</text>
+
+  <!-- AI note -->
+  <rect x="360" y="430" width="180" height="52" rx="8" fill="#ea580c" opacity="0.08" stroke="#ea580c" stroke-width="1"/>
+  <text x="450" y="450" fill="#ea580c" font-size="10" font-weight="700" text-anchor="middle">Claude Sonnet 4.6</text>
+  <text x="450" y="466" fill="#475569" font-size="9" text-anchor="middle">cats 08, 10, 12, 13, 15</text>
+  <text x="450" y="480" fill="#64748b" font-size="9" text-anchor="middle">NO GPT-4 / 3.5</text>
+
+  <!-- Legend -->
+  <g font-size="10" fill="#475569">
+    <circle cx="56" cy="598" r="4" fill="#ea580c"/><text x="68" y="602">cat08 content factory</text>
+    <circle cx="196" cy="598" r="4" fill="#d97706"/><text x="208" y="602">cat12 thought leadership</text>
+    <circle cx="336" cy="598" r="4" fill="#0891b2"/><text x="348" y="602">cat13 SMM</text>
+    <circle cx="416" cy="598" r="4" fill="#7c3aed"/><text x="428" y="602">cat09 email</text>
+    <circle cx="506" cy="598" r="4" fill="#059669"/><text x="518" y="602">cat15 reputation</text>
+    <circle cx="606" cy="598" r="4" fill="#64748b"/><text x="618" y="602">UGC feedback</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="40" y1="610" x2="1060" y2="610" stroke="#e2e8f0" stroke-width="0.5"/>
+  <text x="550" y="598" fill="#64748b" font-size="9.5" text-anchor="middle">AI content brief → 4 distribution channels → UGC feedback → new brief cycle</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: s009 · next: s011 · standalone</text>
+</svg>

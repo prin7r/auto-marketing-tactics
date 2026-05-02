@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.5"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0891b2"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arr-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#ea580c"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- DATA SOURCES row -->
+  <!-- Bombora -->
+  <rect x="30" y="100" width="170" height="130" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <rect x="30" y="100" width="170" height="26" rx="10" fill="#ea580c"/>
+  <rect x="30" y="118" width="170" height="8" fill="#ea580c"/>
+  <text x="48" y="116" fill="#ffffff" font-size="10" font-weight="700">Bombora</text>
+  <text x="48" y="142" fill="#334155" font-size="10" font-weight="600">Company Surge</text>
+  <text x="48" y="158" fill="#475569" font-size="9.5">5,000+ publishers</text>
+  <text x="48" y="172" fill="#475569" font-size="9.5">Topic-level scores</text>
+  <text x="48" y="186" fill="#475569" font-size="9.5">Cron: 02:00 UTC</text>
+  <text x="48" y="218" fill="#64748b" font-size="9">src: bombora-surge.worker.ts</text>
+
+  <!-- 6sense -->
+  <rect x="220" y="100" width="170" height="130" rx="10" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <rect x="220" y="100" width="170" height="26" rx="10" fill="#059669"/>
+  <rect x="220" y="118" width="170" height="8" fill="#059669"/>
+  <text x="238" y="116" fill="#ffffff" font-size="10" font-weight="700">6sense</text>
+  <text x="238" y="142" fill="#334155" font-size="10" font-weight="600">Buying Pipeline</text>
+  <text x="238" y="158" fill="#475569" font-size="9.5">5 stages: anon→converted</text>
+  <text x="238" y="172" fill="#475569" font-size="9.5">Account-level intent</text>
+  <text x="238" y="186" fill="#475569" font-size="9.5">Technographic data</text>
+  <text x="238" y="218" fill="#64748b" font-size="9">src: 6sense.client.ts</text>
+
+  <!-- Arrows: sources → scorer -->
+  <line x1="200" y1="165" x2="230" y2="165" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <line x1="390" y1="165" x2="420" y2="165" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- ICP SCORER — center -->
+  <rect x="410" y="90" width="280" height="160" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <rect x="410" y="90" width="280" height="26" rx="10" fill="#7c3aed"/>
+  <rect x="410" y="108" width="280" height="8" fill="#7c3aed"/>
+  <text x="428" y="106" fill="#ffffff" font-size="10" font-weight="700">ICP Scorer — Composite Formula</text>
+
+  <!-- Weights table -->
+  <rect x="428" y="122" width="244" height="110" rx="5" fill="#ffffff" stroke="#7c3aed" stroke-width="1"/>
+  <text x="442" y="138" fill="#7c3aed" font-size="9" font-weight="700">Firmographic   w=0.25</text>
+  <text x="442" y="154" fill="#7c3aed" font-size="9" font-weight="700">Technographic  w=0.25</text>
+  <text x="442" y="170" fill="#7c3aed" font-size="9" font-weight="700">Behavioral     w=0.20</text>
+  <text x="442" y="186" fill="#7c3aed" font-size="9" font-weight="700">Financial      w=0.15</text>
+  <text x="442" y="202" fill="#7c3aed" font-size="9" font-weight="700">Intent         w=0.15</text>
+  <text x="442" y="220" fill="#64748b" font-size="9">Score = Σ wᵢ × normalized_fieldᵢ</text>
+
+  <!-- Arrows: scorer → 3 enrich paths -->
+  <line x1="550" y1="250" x2="550" y2="278" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <line x1="380" y1="290" x2="200" y2="290" stroke="#475569" stroke-width="1.2" marker-end="url(#arr-cyan)"/>
+  <line x1="550" y1="290" x2="550" y2="290" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <line x1="720" y1="290" x2="900" y2="290" stroke="#475569" stroke-width="1.2" marker-end="url(#arr-orange)"/>
+
+  <!-- 3 ENRICHMENT PATHS -->
+  <!-- Cognism -->
+  <rect x="30" y="300" width="160" height="110" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <rect x="30" y="300" width="160" height="26" rx="10" fill="#ea580c"/>
+  <rect x="30" y="318" width="160" height="8" fill="#ea580c"/>
+  <text x="48" y="316" fill="#ffffff" font-size="10" font-weight="700">Cognism</text>
+  <text x="48" y="340" fill="#334155" font-size="9.5" font-weight="600">EU / UK / APAC</text>
+  <text x="48" y="356" fill="#475569" font-size="9">Scrubbed emails</text>
+  <text x="48" y="370" fill="#475569" font-size="9">GDPR-compliant</text>
+  <text x="48" y="384" fill="#475569" font-size="9">Validated LinkedIn</text>
+  <text x="48" y="402" fill="#64748b" font-size="9">src: cognism.ts</text>
+
+  <!-- Apollo -->
+  <rect x="210" y="300" width="160" height="110" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="210" y="300" width="160" height="26" rx="10" fill="#475569"/>
+  <rect x="210" y="318" width="160" height="8" fill="#475569"/>
+  <text x="228" y="316" fill="#ffffff" font-size="10" font-weight="700">Apollo</text>
+  <text x="228" y="340" fill="#334155" font-size="9.5" font-weight="600">US / RU / CIS</text>
+  <text x="228" y="356" fill="#475569" font-size="9">Company enrichment</text>
+  <text x="228" y="370" fill="#475569" font-size="9">Contact enrichment</text>
+  <text x="228" y="384" fill="#475569" font-size="9">Broader coverage</text>
+  <text x="228" y="402" fill="#64748b" font-size="9">src: apollo.ts</text>
+
+  <!-- Clearbit -->
+  <rect x="390" y="300" width="160" height="110" rx="10" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <rect x="390" y="300" width="160" height="26" rx="10" fill="#059669"/>
+  <rect x="390" y="318" width="160" height="8" fill="#059669"/>
+  <text x="408" y="316" fill="#ffffff" font-size="10" font-weight="700">Clearbit</text>
+  <text x="408" y="340" fill="#334155" font-size="9.5" font-weight="600">IP → Company Reveal</text>
+  <text x="408" y="356" fill="#475569" font-size="9">Reverse WHOIS</text>
+  <text x="408" y="370" fill="#475569" font-size="9">Anonymous traffic</text>
+  <text x="408" y="384" fill="#475569" font-size="9">Real-time lookup</text>
+  <text x="408" y="402" fill="#64748b" font-size="9">src: clearbit.ts</text>
+
+  <!-- Arrows to output cats -->
+  <line x1="90" y1="410" x2="90" y2="445" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <line x1="290" y1="410" x2="290" y2="445" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <line x1="470" y1="410" x2="470" y2="445" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+
+  <!-- OUTPUT CATEGORIES -->
+  <!-- cat09 Outbound -->
+  <rect x="30" y="455" width="120" height="80" rx="8" fill="#ffffff" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="90" y="475" fill="#e11d48" font-size="10" text-anchor="middle" font-weight="700">cat09</text>
+  <text x="90" y="489" fill="#334155" font-size="9" text-anchor="middle">Outbound</text>
+  <text x="90" y="503" fill="#475569" font-size="8.5" text-anchor="middle">ICP-scored</text>
+  <text x="90" y="515" fill="#475569" font-size="8.5" text-anchor="middle">account list</text>
+  <text x="90" y="527" fill="#475569" font-size="8.5" text-anchor="middle">→ cold email</text>
+
+  <!-- cat05 LinkedIn -->
+  <rect x="170" y="455" width="120" height="80" rx="8" fill="#ffffff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="230" y="475" fill="#0891b2" font-size="10" text-anchor="middle" font-weight="700">cat05</text>
+  <text x="230" y="489" fill="#334155" font-size="9" text-anchor="middle">LinkedIn</text>
+  <text x="230" y="503" fill="#475569" font-size="8.5" text-anchor="middle">Matched</text>
+  <text x="230" y="515" fill="#475569" font-size="8.5" text-anchor="middle">Audiences</text>
+  <text x="230" y="527" fill="#475569" font-size="8.5" text-anchor="middle">UTM → upload</text>
+
+  <!-- cat16 Personalization -->
+  <rect x="310" y="455" width="120" height="80" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.5"/>
+  <text x="370" y="475" fill="#d97706" font-size="10" text-anchor="middle" font-weight="700">cat16</text>
+  <text x="370" y="489" fill="#334155" font-size="9" text-anchor="middle">Personalization</text>
+  <text x="370" y="503" fill="#475569" font-size="8.5" text-anchor="middle">tech stack</text>
+  <text x="370" y="515" fill="#475569" font-size="8.5" text-anchor="middle">→ dynamic</text>
+  <text x="370" y="527" fill="#475569" font-size="8.5" text-anchor="middle">content vars</text>
+
+  <!-- Legend -->
+  <g font-size="9.5" fill="#475569">
+    <circle cx="580" cy="455" r="5" fill="#ea580c"/><text x="594" y="459">Bombora data</text>
+    <circle cx="580" cy="475" r="5" fill="#059669"/><text x="594" y="479">6sense pipeline</text>
+    <circle cx="580" cy="495" r="5" fill="#7c3aed"/><text x="594" y="499">ICP scorer</text>
+    <circle cx="760" cy="455" r="5" fill="#0891b2"/><text x="774" y="459">Cognism (GDPR)</text>
+    <circle cx="760" cy="475" r="5" fill="#475569"/><text x="774" y="479">Apollo (US/CIS)</text>
+    <circle cx="760" cy="495" r="5" fill="#059669"/><text x="774" y="499">Clearbit IP reveal</text>
+    <circle cx="940" cy="455" r="5" fill="#e11d48"/><text x="954" y="459">cat09 outbound</text>
+    <circle cx="940" cy="475" r="5" fill="#0891b2"/><text x="954" y="479">cat05 LinkedIn</text>
+    <circle cx="940" cy="495" r="5" fill="#d97706"/><text x="954" y="499">cat16 personalize</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="550" y="598" fill="#64748b" font-size="10.5" text-anchor="middle">Enrichment-first: Bombora surge + 6sense stage → 5-dimension ICP composite → geo-routed enrichers → 3 output feeds</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: 019 · next: 021 · standalone</text>
+</svg>

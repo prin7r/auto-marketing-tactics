@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.4"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- 4 platform boxes row y=100 -->
+  <!-- Meta -->
+  <rect x="30" y="100" width="240" height="80" rx="8" fill="#f0f9ff" stroke="#0891b2" stroke-width="1.5"/>
+  <text x="150" y="120" fill="#0891b2" font-size="11" font-weight="700" text-anchor="middle">Meta</text>
+  <text x="150" y="136" fill="#475569" font-size="10" text-anchor="middle">Graph API v19</text>
+  <text x="150" y="150" fill="#475569" font-size="10" text-anchor="middle">Custom Audience + CAPI</text>
+  <text x="150" y="168" fill="#64748b" font-size="9" text-anchor="middle">audience/upload · ФЗ-152 hash only</text>
+
+  <!-- VK -->
+  <rect x="290" y="100" width="240" height="80" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="410" y="120" fill="#ea580c" font-size="11" font-weight="700" text-anchor="middle">VK</text>
+  <text x="410" y="136" fill="#475569" font-size="10" text-anchor="middle">API v5.131</text>
+  <text x="410" y="150" fill="#475569" font-size="10" text-anchor="middle">Matched Audiences</text>
+  <text x="410" y="168" fill="#64748b" font-size="9" text-anchor="middle">ОРД registration required</text>
+
+  <!-- LinkedIn -->
+  <rect x="550" y="100" width="240" height="80" rx="8" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <text x="670" y="120" fill="#059669" font-size="11" font-weight="700" text-anchor="middle">LinkedIn</text>
+  <text x="670" y="136" fill="#475569" font-size="10" text-anchor="middle">Marketing API v202402</text>
+  <text x="670" y="150" fill="#475569" font-size="10" text-anchor="middle">Matched Audience API</text>
+  <text x="670" y="168" fill="#64748b" font-size="9" text-anchor="middle">100 req/min/IP rate limit</text>
+
+  <!-- Telegram -->
+  <rect x="810" y="100" width="260" height="80" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="940" y="120" fill="#475569" font-size="11" font-weight="700" text-anchor="middle">Telegram</text>
+  <text x="940" y="136" fill="#475569" font-size="10" text-anchor="middle">Bot API v6.8</text>
+  <text x="940" y="150" fill="#475569" font-size="10" text-anchor="middle">list management</text>
+  <text x="940" y="168" fill="#64748b" font-size="9" text-anchor="middle">Bot API audience</text>
+
+  <!-- Arrows down to audience hasher -->
+  <line x1="150" y1="180" x2="150" y2="220" stroke="#0891b2" stroke-width="1.2" marker-end="url(#arr)" stroke-dasharray="4 3"/>
+  <line x1="410" y1="180" x2="410" y2="220" stroke="#ea580c" stroke-width="1.2" marker-end="url(#arr)" stroke-dasharray="4 3"/>
+  <line x1="670" y1="180" x2="670" y2="220" stroke="#059669" stroke-width="1.2" marker-end="url(#arr)" stroke-dasharray="4 3"/>
+  <line x1="940" y1="180" x2="940" y2="220" stroke="#94a3b8" stroke-width="1.2" marker-end="url(#arr)" stroke-dasharray="4 3"/>
+
+  <!-- ФЗ-152 audience hasher (violet, prominent) -->
+  <rect x="280" y="220" width="540" height="100" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="550" y="242" fill="#7c3aed" font-size="11" font-weight="700" text-anchor="middle">ФЗ-152 Audience Hasher</text>
+  <line x1="288" y1="250" x2="812" y2="250" stroke="#7c3aed" stroke-width="0.5" opacity="0.4"/>
+  <text x="296" y="268" fill="#334155" font-size="10">SHA-256 HMAC — no raw PII ever sent to platform APIs</text>
+  <text x="296" y="284" fill="#334155" font-size="10">In-memory hashing before audience/upload calls</text>
+  <text x="296" y="300" fill="#64748b" font-size="9">email/phone → HMAC digest → platform · raw PII never serialized</text>
+  <text x="780" y="300" fill="#7c3aed" font-size="13" font-weight="700" text-anchor="end">lock</text>
+
+  <!-- Arrows from hasher to platform APIs (rightward) -->
+  <line x1="820" y1="250" x2="860" y2="190" stroke="#7c3aed" stroke-width="1.2" marker-end="url(#arr-violet)"/>
+  <text x="840" y="218" fill="#7c3aed" font-size="8">hash only</text>
+
+  <line x1="820" y1="270" x2="860" y2="270" stroke="#7c3aed" stroke-width="1.2" marker-end="url(#arr-violet)"/>
+
+  <line x1="820" y1="270" x2="940" y2="270" stroke="#7c3aed" stroke-width="1.2" marker-end="url(#arr-violet)"/>
+
+  <!-- BullMQ 4-worker pool -->
+  <rect x="280" y="350" width="540" height="120" rx="8" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <text x="550" y="370" fill="#059669" font-size="11" font-weight="700" text-anchor="middle">BullMQ Workers · @fastify/rate-limit 100 req/min/IP</text>
+  <line x1="288" y1="378" x2="812" y2="378" stroke="#059669" stroke-width="0.5" opacity="0.4"/>
+
+  <!-- 4 worker cells -->
+  <rect x="288" y="386" width="120" height="72" rx="6" fill="#f0f9ff" stroke="#0891b2" stroke-width="1"/>
+  <text x="348" y="404" fill="#0891b2" font-size="10" font-weight="700" text-anchor="middle">meta-sync</text>
+  <text x="348" y="418" fill="#64748b" font-size="9" text-anchor="middle">Custom Audience</text>
+  <text x="348" y="430" fill="#64748b" font-size="9" text-anchor="middle">CAPI upload</text>
+  <text x="348" y="448" fill="#94a3b8" font-size="8" text-anchor="middle">Graph API v19</text>
+
+  <rect x="416" y="386" width="120" height="72" rx="6" fill="#fff7ed" stroke="#ea580c" stroke-width="1"/>
+  <text x="476" y="404" fill="#ea580c" font-size="10" font-weight="700" text-anchor="middle">vk-sync</text>
+  <text x="476" y="418" fill="#64748b" font-size="9" text-anchor="middle">audience sync</text>
+  <text x="476" y="430" fill="#64748b" font-size="9" text-anchor="middle">ОРД gate</text>
+  <text x="476" y="448" fill="#94a3b8" font-size="8" text-anchor="middle">VK API v5.131</text>
+
+  <rect x="544" y="386" width="120" height="72" rx="6" fill="#f0fdf4" stroke="#059669" stroke-width="1"/>
+  <text x="604" y="404" fill="#059669" font-size="10" font-weight="700" text-anchor="middle">linkedin-sync</text>
+  <text x="604" y="418" fill="#64748b" font-size="9" text-anchor="middle">Matched Audience</text>
+  <text x="604" y="430" fill="#64748b" font-size="9" text-anchor="middle">API v202402</text>
+  <text x="604" y="448" fill="#94a3b8" font-size="8" text-anchor="middle">LinkedIn MAPI</text>
+
+  <rect x="672" y="386" width="148" height="72" rx="6" fill="#f8fafc" stroke="#94a3b8" stroke-width="1"/>
+  <text x="746" y="404" fill="#475569" font-size="10" font-weight="700" text-anchor="middle">telegram-audience</text>
+  <text x="746" y="418" fill="#64748b" font-size="9" text-anchor="middle">Bot API</text>
+  <text x="746" y="430" fill="#64748b" font-size="9" text-anchor="middle">list mgmt</text>
+  <text x="746" y="448" fill="#94a3b8" font-size="8" text-anchor="middle">Bot API v6.8</text>
+
+  <!-- VK ОРД stamp -->
+  <rect x="30" y="350" width="220" height="56" rx="6" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="5 3"/>
+  <text x="140" y="370" fill="#ea580c" font-size="10" font-weight="700" text-anchor="middle">VK ОРД Registration</text>
+  <text x="140" y="386" fill="#64748b" font-size="9" text-anchor="middle">required before Russian ad targeting</text>
+  <text x="220" y="396" fill="#ea580c" font-size="12" font-weight="700" text-anchor="end">stamp</text>
+
+  <!-- Arrow: vk-sync → ОРД (enforcement) -->
+  <line x1="416" y1="412" x2="250" y2="378" stroke="#ea580c" stroke-width="1" marker-end="url(#arr)" stroke-dasharray="4 3"/>
+  <text x="330" y="398" fill="#ea580c" font-size="8">ОРД gate</text>
+
+  <!-- takeaway -->
+  <rect x="30" y="490" width="1040" height="36" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="44" y="512" fill="#7c3aed" font-size="10" font-weight="700">TAKEAWAY</text>
+  <text x="112" y="512" fill="#334155" font-size="10">4 platforms unified via ФЗ-152 SHA-256 HMAC hasher — raw PII never exits the service boundary.</text>
+
+  <!-- legend -->
+  <g font-size="9.5" fill="#475569">
+    <circle cx="44" cy="546" r="4" fill="#0891b2"/><text x="56" y="550">Meta</text>
+    <circle cx="100" cy="546" r="4" fill="#ea580c"/><text x="112" y="550">VK</text>
+    <circle cx="148" cy="546" r="4" fill="#059669"/><text x="160" y="550">LinkedIn</text>
+    <circle cx="228" cy="546" r="4" fill="#94a3b8"/><text x="240" y="550">Telegram</text>
+    <circle cx="316" cy="546" r="4" fill="#7c3aed"/><text x="328" y="550">ФЗ-152 hasher</text>
+    <circle cx="420" cy="546" r="4" fill="#059669"/><text x="432" y="550">BullMQ</text>
+  </g>
+
+  <!-- footer bar -->
+  <text x="550" y="602" fill="#64748b" font-size="10" text-anchor="middle">Social Targeting — Meta v19 · VK v5.131 · LinkedIn v202402 · Telegram v6.8 · ФЗ-152 SHA-256 HMAC · BullMQ 4 workers</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: s017 · next: s019 · standalone</text>
+</svg>

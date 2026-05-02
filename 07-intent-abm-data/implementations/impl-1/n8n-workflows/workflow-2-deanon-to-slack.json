@@ -1,0 +1,137 @@
+{
+  "name": "ABM Workflow 2: Visitor De-anon → Slack + HubSpot",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadfeeder-visitor",
+        "responseMode": "onReceived",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "n1-webhook",
+      "name": "Leadfeeder Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [240, 300],
+      "webhookId": "leadfeeder-visitor-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate Leadfeeder webhook signature + parse payload\n// Dealfront/Leadfeeder sends HMAC-SHA256 signature in X-Leadfeeder-Signature header\n// Docs: https://docs.dealfront.com/api/webhooks (TODO: verify header name post-rebrand)\n\nconst crypto = require('crypto');\nconst body = $input.first().json.body;\nconst rawBody = $input.first().json.rawBody || JSON.stringify(body);\nconst signature = $input.first().json.headers?.['x-leadfeeder-signature'] ||\n                  $input.first().json.headers?.['x-dealfront-signature'];\n\nconst secret = process.env.LEADFEEDER_WEBHOOK_SECRET;\nif (secret && signature) {\n  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');\n  if (signature !== expected) {\n    $logger.warn('[ABM_DEANON] Webhook signature mismatch — possible spoofed request');\n    // In production: throw new Error('Invalid signature'); — soft fail for now\n  }\n}\n\n// Normalize Leadfeeder payload structure\n// TODO: verify field names — Dealfront rebrand may change payload schema\nconst visit = body?.visit || body;\nconst company = body?.company || body?.organization;\n\nreturn [{\n  json: {\n    visit_id: visit?.id || visit?.visit_id,\n    company_name: company?.name || visit?.company_name,\n    domain: company?.website || company?.domain || visit?.domain,\n    ip_address: visit?.ip || visit?.ip_address,\n    pages_visited: visit?.pages || [],\n    visit_time: visit?.first_seen || visit?.created_at || new Date().toISOString(),\n    lead_quality: company?.quality || null,\n    source_medium: visit?.source ? `${visit.source}/${visit.medium}` : null,\n    raw_payload: body\n  }\n}];"
+      },
+      "id": "n2-parse-webhook",
+      "name": "Validate & Parse Leadfeeder Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Clearbit Reveal: IP → Company enrichment\n// API: https://clearbit.com/docs#reveal-api\n// GET https://reveal.clearbit.com/v1/companies/find?domain=example.com\n// Note: Clearbit Reveal is HubSpot-owned since 2023; some endpoints deprecated — verify\n\nconst item = $input.first().json;\nconst domain = item.domain;\nconst ip = item.ip_address;\n\nif (!domain && !ip) {\n  $logger.warn('[ABM_DEANON] No domain or IP in Leadfeeder payload — skipping enrichment');\n  return [{ json: { ...item, clearbit: null, skip_reason: 'no_domain_or_ip' } }];\n}\n\ntry {\n  let url;\n  if (domain) {\n    url = `${process.env.CLEARBIT_REVEAL_ENDPOINT}?domain=${encodeURIComponent(domain)}`;\n  } else {\n    // Fallback: reverse-IP lookup via Clearbit Reveal\n    url = `${process.env.CLEARBIT_REVEAL_ENDPOINT}?ip=${ip}`;\n  }\n\n  const response = await $http.request({\n    method: 'GET',\n    url,\n    headers: {\n      'Authorization': `Bearer ${process.env.CLEARBIT_API_KEY}`,\n      'Content-Type': 'application/json'\n    }\n  });\n\n  const cb = response.data;\n  $logger.info(`[ABM_DEANON] Clearbit revealed: ${cb?.company?.name} (${cb?.company?.domain})`);\n\n  return [{\n    json: {\n      ...item,\n      domain: cb?.company?.domain || domain,\n      company_name: cb?.company?.name || item.company_name,\n      clearbit: {\n        company_domain: cb?.company?.domain,\n        company_name: cb?.company?.name,\n        employee_count: cb?.company?.metrics?.employees,\n        estimated_annual_revenue: cb?.company?.metrics?.estimatedAnnualRevenue,\n        industry: cb?.company?.category?.industry,\n        sub_industry: cb?.company?.category?.subIndustry,\n        tech_stack: cb?.company?.tech || [],\n        linkedin_handle: cb?.company?.linkedin?.handle,\n        twitter_handle: cb?.company?.twitter?.handle,\n        location_country: cb?.company?.geo?.country,\n        location_city: cb?.company?.geo?.city\n      }\n    }\n  }];\n} catch (err) {\n  $logger.warn(`[ABM_DEANON] Clearbit Reveal failed: ${err.message}`);\n  return [{ json: { ...item, clearbit: null, skip_reason: `clearbit_error: ${err.message}` } }];\n}"
+      },
+      "id": "n3-clearbit-reveal",
+      "name": "Clearbit Reveal Enrichment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ICP qualification check: only alert on ICP-matching companies\n// Uses same ICP_INDUSTRIES + employee range as Workflow 1 scoring\n\nconst item = $input.first().json;\nconst clearbit = item.clearbit;\n\nif (!clearbit || !clearbit.company_domain) {\n  return [{ json: { ...item, icp_match: false, icp_reason: 'no_clearbit_data' } }];\n}\n\nconst ICP_INDUSTRIES = (process.env.ICP_INDUSTRIES || 'fintech,insurtech,proptech,saas,software').split(',');\nconst ICP_MIN_EMP = parseInt(process.env.ICP_MIN_EMPLOYEES || '50');\nconst ICP_MAX_EMP = parseInt(process.env.ICP_MAX_EMPLOYEES || '2000');\n\nconst industry = (clearbit.industry || '').toLowerCase();\nconst subIndustry = (clearbit.sub_industry || '').toLowerCase();\nconst emp = clearbit.employee_count || 0;\n\nconst industryMatch = ICP_INDUSTRIES.some(i => industry.includes(i) || subIndustry.includes(i));\nconst sizeMatch = emp === 0 || (emp >= ICP_MIN_EMP && emp <= ICP_MAX_EMP);\n\nconst icpMatch = industryMatch || sizeMatch;\nconst icpReason = [];\nif (industryMatch) icpReason.push(`industry:${clearbit.industry}`);\nif (sizeMatch && emp > 0) icpReason.push(`size:${emp}`);\n\n$logger.info(`[ABM_DEANON] ICP check for ${clearbit.company_name}: match=${icpMatch} (${icpReason.join(', ')})`);\n\n// Skip non-ICP companies — don't flood Slack with noise\nif (!icpMatch) {\n  return [{ json: { ...item, icp_match: false, icp_reason: 'not_icp', _skip: true } }];\n}\n\nreturn [{ json: { ...item, icp_match: true, icp_reason: icpReason.join(', ') } }];"
+      },
+      "id": "n4-icp-check",
+      "name": "ICP Qualification Filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-skip",
+              "leftValue": "={{ $json._skip }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "notEquals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "n5-icp-gate",
+      "name": "ICP Match Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Create/update HubSpot contact record from de-anonymized visit\n// If company already in HubSpot → associate contact; if not → create company first\n\nconst item = $input.first().json;\nconst cb = item.clearbit;\nconst companyDomain = item.domain || cb?.company_domain;\n\nif (!companyDomain) {\n  return [{ json: { ...item, hubspot_result: 'skipped_no_domain' } }];\n}\n\ntry {\n  // Check if company exists\n  const companySearch = await $http.request({\n    method: 'POST',\n    url: 'https://api.hubapi.com/crm/v3/objects/companies/search',\n    headers: {\n      'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n      'Content-Type': 'application/json'\n    },\n    body: {\n      filterGroups: [{ filters: [{ propertyName: 'domain', operator: 'EQ', value: companyDomain }] }],\n      properties: ['domain', 'name', 'hs_object_id'],\n      limit: 1\n    }\n  });\n\n  let companyId = companySearch.data?.results?.[0]?.id;\n\n  if (!companyId) {\n    // Create company\n    const createRes = await $http.request({\n      method: 'POST',\n      url: 'https://api.hubapi.com/crm/v3/objects/companies',\n      headers: {\n        'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n        'Content-Type': 'application/json'\n      },\n      body: {\n        properties: {\n          name: cb?.company_name || item.company_name || companyDomain,\n          domain: companyDomain,\n          numberofemployees: String(cb?.employee_count || ''),\n          industry: cb?.industry || '',\n          city: cb?.location_city || '',\n          country: cb?.location_country || '',\n          abm_first_visit: new Date().toISOString(),\n          abm_visit_source: item.source_medium || 'direct'\n        }\n      }\n    });\n    companyId = createRes.data?.id;\n    $logger.info(`[ABM_DEANON] Created HubSpot company: ${companyDomain} (id: ${companyId})`);\n  } else {\n    // Update visit count + last seen\n    await $http.request({\n      method: 'PATCH',\n      url: `https://api.hubapi.com/crm/v3/objects/companies/${companyId}`,\n      headers: {\n        'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n        'Content-Type': 'application/json'\n      },\n      body: {\n        properties: {\n          abm_last_visit: new Date().toISOString(),\n          abm_visit_source: item.source_medium || 'direct'\n        }\n      }\n    });\n  }\n\n  return [{ json: { ...item, hubspot_company_id: companyId } }];\n} catch (err) {\n  $logger.error(`[ABM_DEANON] HubSpot contact create failed: ${err.message}`);\n  return [{ json: { ...item, hubspot_result: `error: ${err.message}` } }];\n}"
+      },
+      "id": "n6-hubspot-contact",
+      "name": "Create/Update HubSpot Company",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Send real-time Slack alert to #abm-signals + #sales channels\nconst item = $input.first().json;\nconst cb = item.clearbit || {};\n\nconst companyName = cb.company_name || item.company_name || item.domain;\nconst domain = item.domain || cb.company_domain;\nconst emp = cb.employee_count ? `${cb.employee_count} employees` : 'size unknown';\nconst industry = cb.industry || 'industry unknown';\nconst country = cb.location_country || '';\nconst pages = (item.pages_visited || []).slice(0, 3).map(p => p.url || p.path || p).join(', ');\nconst time = new Date(item.visit_time).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC';\n\nconst slackMessage = {\n  channel: process.env.SLACK_ABM_CHANNEL_ID,\n  text: `Anonymous visitor de-anonymized: ${companyName}`,\n  blocks: [\n    {\n      type: 'section',\n      text: {\n        type: 'mrkdwn',\n        text: `:eye: *Anonymous visitor identified*\\n*Company:* ${companyName}\\n*Domain:* ${domain}\\n*Sector:* ${industry} | ${emp} | ${country}\\n*Pages visited:* ${pages || 'homepage'}\\n*Time:* ${time}`\n      },\n      accessory: {\n        type: 'button',\n        text: { type: 'plain_text', text: 'Open HubSpot' },\n        url: `https://app.hubspot.com/contacts/${process.env.HUBSPOT_PORTAL_ID}/company/${item.hubspot_company_id || ''}`\n      }\n    },\n    {\n      type: 'context',\n      elements: [\n        { type: 'mrkdwn', text: `ICP match: ${item.icp_reason} | Source: Leadfeeder + Clearbit Reveal` }\n      ]\n    }\n  ]\n};\n\nawait $http.request({\n  method: 'POST',\n  url: 'https://slack.com/api/chat.postMessage',\n  headers: {\n    'Authorization': `Bearer ${process.env.SLACK_BOT_TOKEN}`,\n    'Content-Type': 'application/json'\n  },\n  body: slackMessage\n});\n\n$logger.info(`[ABM_DEANON] Slack alert sent for ${companyName}`);\nreturn [$input.first()];"
+      },
+      "id": "n7-slack-alert",
+      "name": "Alert Slack #abm-signals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log visit to Postgres engagements table\nconst { Client } = require('pg');\nconst client = new Client({ connectionString: process.env.DATABASE_URL });\nawait client.connect();\n\nconst item = $input.first().json;\ntry {\n  await client.query(`\n    INSERT INTO engagements (domain, event_type, pages_visited, visit_time, source_medium, metadata)\n    VALUES ($1, 'website_visit', $2, $3, $4, $5)\n    ON CONFLICT DO NOTHING\n  `, [\n    item.domain || item.clearbit?.company_domain,\n    JSON.stringify(item.pages_visited || []),\n    item.visit_time || new Date().toISOString(),\n    item.source_medium,\n    JSON.stringify({ visit_id: item.visit_id, ip: item.ip_address, clearbit_quality: item.lead_quality })\n  ]);\n} catch (err) {\n  $logger.error(`[ABM_DEANON] DB engagement insert failed: ${err.message}`);\n} finally {\n  await client.end();\n}\n\nreturn [$input.first()];"
+      },
+      "id": "n8-db-log",
+      "name": "Log Engagement to Postgres",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Non-ICP company visited: log silently for reporting only, no Slack alert\nconst item = $input.first().json;\n$logger.info(`[ABM_DEANON] Non-ICP visit logged silently: ${item.domain} (${item.icp_reason})`);\nreturn [$input.first()];"
+      },
+      "id": "n9-non-icp-log",
+      "name": "Log Non-ICP Visit (Silent)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 400]
+    }
+  ],
+  "connections": {
+    "Leadfeeder Webhook": { "main": [[{ "node": "Validate & Parse Leadfeeder Payload", "type": "main", "index": 0 }]] },
+    "Validate & Parse Leadfeeder Payload": { "main": [[{ "node": "Clearbit Reveal Enrichment", "type": "main", "index": 0 }]] },
+    "Clearbit Reveal Enrichment": { "main": [[{ "node": "ICP Qualification Filter", "type": "main", "index": 0 }]] },
+    "ICP Qualification Filter": { "main": [[{ "node": "ICP Match Gate", "type": "main", "index": 0 }]] },
+    "ICP Match Gate": {
+      "main": [
+        [{ "node": "Create/Update HubSpot Company", "type": "main", "index": 0 }],
+        [{ "node": "Log Non-ICP Visit (Silent)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Create/Update HubSpot Company": { "main": [[{ "node": "Alert Slack #abm-signals", "type": "main", "index": 0 }]] },
+    "Alert Slack #abm-signals": { "main": [[{ "node": "Log Engagement to Postgres", "type": "main", "index": 0 }]] }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": ["abm", "deanonymization", "slack"],
+  "meta": {
+    "description": "Real-time: Leadfeeder webhook → Clearbit Reveal enrich → ICP gate → Slack #abm-signals alert + HubSpot contact create",
+    "version": "1.0.0"
+  }
+}

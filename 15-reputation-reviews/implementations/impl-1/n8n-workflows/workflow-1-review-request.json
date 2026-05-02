@@ -1,0 +1,352 @@
+{
+  "name": "Workflow 1: Review Request — Order Fulfilled → Email+SMS+WhatsApp",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "order-fulfilled",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node_trigger_order",
+      "name": "Webhook: Order Fulfilled",
+      "type": "n8n-nodes-base.webhook",
+      "position": [240, 300],
+      "webhookId": "order-fulfilled-webhook",
+      "typeVersion": 1,
+      "notes": "Receives order.fulfilled events from Shopify/WooCommerce/CRM. Expected payload: { order_id, customer_email, customer_phone, customer_name, locale, platform, order_total, order_items, location_id }"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: true, order_id: $json.order_id }) }}"
+      },
+      "id": "node_respond_ok",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [460, 180],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "unit": "days",
+        "amount": "={{ $env.REVIEW_REQUEST_DELAY_DAYS || 5 }}"
+      },
+      "id": "node_wait_delay",
+      "name": "Wait: Delivery Delay",
+      "type": "n8n-nodes-base.wait",
+      "position": [460, 360],
+      "typeVersion": 1,
+      "notes": "Wait configured number of days after fulfillment to allow delivery before asking for review"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, email, phone, locale, request_count_ytd, nps_last FROM customers WHERE email = $1 LIMIT 1",
+        "additionalFields": {
+          "queryParams": "={{ [$json.customer_email] }}"
+        }
+      },
+      "id": "node_check_customer",
+      "name": "Postgres: Check Customer + Request Count",
+      "type": "n8n-nodes-base.postgres",
+      "position": [680, 360],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } },
+      "notes": "Check if customer exists and how many review requests they've received this year (anti-spam guard)"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.request_count_ytd || 0 }}",
+              "operation": "smallerEqual",
+              "value2": "={{ parseInt($env.REVIEW_REQUEST_MAX_PER_YEAR) || 2 }}"
+            }
+          ]
+        }
+      },
+      "id": "node_spam_guard",
+      "name": "IF: Under Request Limit",
+      "type": "n8n-nodes-base.if",
+      "position": [900, 360],
+      "typeVersion": 1,
+      "notes": "Skip if customer has already received too many review requests this year"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $('Webhook: Order Fulfilled').item.json.platform }}",
+              "operation": "equal",
+              "value2": "b2b"
+            }
+          ]
+        }
+      },
+      "id": "node_route_b2b",
+      "name": "IF: B2B Platform?",
+      "type": "n8n-nodes-base.if",
+      "position": [1120, 300],
+      "typeVersion": 1,
+      "notes": "Route B2B customers to G2 or Trustpilot; consumer customers to GBP or Яндекс by locale"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $('Webhook: Order Fulfilled').item.json.locale }}",
+              "operation": "startsWith",
+              "value2": "ru"
+            }
+          ]
+        }
+      },
+      "id": "node_route_locale",
+      "name": "IF: RU Locale?",
+      "type": "n8n-nodes-base.if",
+      "position": [1120, 480],
+      "typeVersion": 1,
+      "notes": "RU locale → Яндекс.Карты review link; others → Google Business Profile review link"
+    },
+    {
+      "parameters": {
+        "jsCode": "// B2B → G2 link\nconst productId = $env.G2_PRODUCT_ID || 'your-product';\nconst customerName = $('Webhook: Order Fulfilled').item.json.customer_name;\nreturn [{\n  json: {\n    review_url: `https://www.g2.com/products/${productId}/reviews/new`,\n    platform_name: 'G2',\n    subject_ru: null,\n    subject_en: `How was your experience with us, ${customerName}?`,\n    cta_text: 'Share your review on G2',\n    disclosure_text: 'We never compensate for reviews. Your honest opinion helps others make informed decisions.'\n  }\n}];"
+      },
+      "id": "node_link_g2",
+      "name": "Code: Build G2 Review Link",
+      "type": "n8n-nodes-base.code",
+      "position": [1340, 240],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "// Consumer RU → Яндекс.Карты\nconst companyId = $env.YANDEX_BUSINESS_COMPANY_ID || '';\nconst locationId = $('Webhook: Order Fulfilled').item.json.location_id || '';\nconst customerName = $('Webhook: Order Fulfilled').item.json.customer_name;\nreturn [{\n  json: {\n    review_url: `https://yandex.ru/maps/org/${companyId}/${locationId}/reviews/`,\n    platform_name: 'Яндекс.Карты',\n    subject_ru: `${customerName}, поделитесь впечатлением`,\n    subject_en: null,\n    cta_text: 'Оставить отзыв на Яндекс.Картах',\n    disclosure_text: 'Мы не платим за отзывы. Ваше честное мнение важно для нас и других покупателей.'\n  }\n}];"
+      },
+      "id": "node_link_yandex",
+      "name": "Code: Build Яндекс Review Link",
+      "type": "n8n-nodes-base.code",
+      "position": [1340, 420],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "// Consumer Global → Google Business Profile\nconst locationIds = ($env.GBP_LOCATION_IDS || '').split(',');\nconst orderLocation = $('Webhook: Order Fulfilled').item.json.location_id;\nconst locationId = orderLocation || locationIds[0] || '';\nconst placeId = locationId.replace('locations/', '');\nconst customerName = $('Webhook: Order Fulfilled').item.json.customer_name;\nreturn [{\n  json: {\n    review_url: `https://search.google.com/local/writereview?placeid=${placeId}`,\n    platform_name: 'Google',\n    subject_ru: null,\n    subject_en: `${customerName}, how was your experience?`,\n    cta_text: 'Leave a Google Review',\n    disclosure_text: 'We never offer incentives for reviews. Your honest feedback helps others.'\n  }\n}];"
+      },
+      "id": "node_link_gbp",
+      "name": "Code: Build GBP Review Link",
+      "type": "n8n-nodes-base.code",
+      "position": [1340, 540],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge platform data with original order data\nconst order = $('Webhook: Order Fulfilled').item.json;\nconst platform = $input.item.json;\nconst isRU = order.locale && order.locale.startsWith('ru');\nreturn [{\n  json: {\n    ...order,\n    ...platform,\n    is_ru: isRU,\n    send_sms: !!(order.customer_phone),\n    send_whatsapp: !!(order.customer_phone) && order.whatsapp_opted_in,\n    send_email: !!(order.customer_email)\n  }\n}];"
+      },
+      "id": "node_merge_channels",
+      "name": "Code: Merge Order + Platform Data",
+      "type": "n8n-nodes-base.code",
+      "position": [1560, 400],
+      "typeVersion": 2,
+      "notes": "Combines platform routing result with order fields; determines which channels are available"
+    },
+    {
+      "parameters": {
+        "url": "https://api.sendgrid.com/v3/mail/send",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.SENDGRID_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"personalizations\": [{\n    \"to\": [{\"email\": \"{{ $json.customer_email }}\", \"name\": \"{{ $json.customer_name }}\"}]\n  }],\n  \"from\": {\"email\": \"{{ $env.SENDGRID_FROM_EMAIL }}\", \"name\": \"{{ $env.SENDGRID_FROM_NAME }}\"},\n  \"subject\": \"{{ $json.subject_en || $json.subject_ru }}\",\n  \"content\": [{\n    \"type\": \"text/html\",\n    \"value\": \"<p>Dear {{ $json.customer_name }},</p><p>Thank you for your purchase! We'd love to hear your feedback.</p><p><a href='{{ $json.review_url }}' style='background:#0066cc;color:#fff;padding:12px 24px;border-radius:4px;text-decoration:none'>{{ $json.cta_text }}</a></p><p style='color:#888;font-size:12px'>{{ $json.disclosure_text }}</p>\"\n  }]\n}",
+        "options": {}
+      },
+      "id": "node_send_email_global",
+      "name": "HTTP: Send Email (Sendgrid Global)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1780, 280],
+      "typeVersion": 4.1,
+      "notes": "Used for non-RU locales. FTC disclosure_text is always included per 16 CFR Part 255"
+    },
+    {
+      "parameters": {
+        "url": "https://api.unisender.com/ru/api/sendEmail",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendBody": true,
+        "bodyContentType": "form-data",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "api_key", "value": "={{ $env.UNISENDER_API_KEY }}" },
+            { "name": "email", "value": "={{ $json.customer_email }}" },
+            { "name": "sender_name", "value": "={{ $env.UNISENDER_FROM_NAME }}" },
+            { "name": "sender_email", "value": "={{ $env.UNISENDER_FROM_EMAIL }}" },
+            { "name": "subject", "value": "={{ $json.subject_ru || $json.subject_en }}" },
+            { "name": "body", "value": "=<p>Добрый день, {{ $json.customer_name }}!</p><p>Спасибо за покупку. Ваш отзыв очень важен для нас.</p><p><a href='{{ $json.review_url }}'>{{ $json.cta_text }}</a></p><p style='color:#888;font-size:11px'>{{ $json.disclosure_text }}</p>" },
+            { "name": "format", "value": "html" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node_send_email_ru",
+      "name": "HTTP: Send Email (Unisender RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1780, 420],
+      "typeVersion": 4.1
+    },
+    {
+      "parameters": {
+        "url": "https://gate.smsc.ru/api/2/send/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"login\": \"{{ $env.SMSC_LOGIN }}\",\n  \"psw\": \"{{ $env.SMSC_PASSWORD }}\",\n  \"phones\": \"{{ $json.customer_phone }}\",\n  \"mes\": \"{{ $json.customer_name }}, ваш отзыв важен! {{ $json.review_url }}\",\n  \"fmt\": 3\n}",
+        "options": {}
+      },
+      "id": "node_send_sms",
+      "name": "HTTP: Send SMS (SMSC.ru)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1780, 560],
+      "typeVersion": 4.1,
+      "notes": "RU SMS via SMSC.ru. Short message includes first name + review URL only."
+    },
+    {
+      "parameters": {
+        "url": "=https://waba.360dialog.io/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "D360-API-KEY", "value": "={{ $env.DIALOG360_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"to\": \"{{ $json.customer_phone }}\",\n  \"type\": \"template\",\n  \"template\": {\n    \"namespace\": \"{{ $env.DIALOG360_CHANNEL_ID }}\",\n    \"name\": \"{{ $env.WHATSAPP_REVIEW_TEMPLATE_NAME || 'review_request_v1' }}\",\n    \"language\": { \"policy\": \"deterministic\", \"code\": \"{{ $json.locale || 'ru' }}\" },\n    \"components\": [\n      {\n        \"type\": \"body\",\n        \"parameters\": [\n          { \"type\": \"text\", \"text\": \"{{ $json.customer_name }}\" },\n          { \"type\": \"text\", \"text\": \"{{ $json.platform_name }}\" },\n          { \"type\": \"text\", \"text\": \"{{ $json.review_url }}\" }\n        ]\n      }\n    ]\n  }\n}",
+        "options": {}
+      },
+      "id": "node_send_whatsapp",
+      "name": "HTTP: Send WhatsApp (360dialog)",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [1780, 700],
+      "typeVersion": 4.1,
+      "notes": "Requires Meta Business Verification and pre-approved message template. WhatsApp templates must include disclosure language."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO reviews (order_id, customer_email, platform, request_sent_at, status)\n  VALUES ($1, $2, $3, NOW(), 'requested')\n  ON CONFLICT (order_id, platform) DO UPDATE SET request_sent_at = NOW(), status = 'requested';\nINSERT INTO customers (email, locale, request_count_ytd)\n  VALUES ($2, $4, 1)\n  ON CONFLICT (email) DO UPDATE SET request_count_ytd = customers.request_count_ytd + 1;\nINSERT INTO audit_log (entity_type, entity_id, action, actor, metadata)\n  VALUES ('review_request', $1, 'sent', 'n8n-workflow-1', $5::jsonb);",
+        "additionalFields": {
+          "queryParams": "={{ [$json.order_id, $json.customer_email, $json.platform_name, $json.locale, JSON.stringify({ platform: $json.platform_name, channels: { email: $json.send_email, sms: $json.send_sms, whatsapp: $json.send_whatsapp } })] }}"
+        }
+      },
+      "id": "node_log_request",
+      "name": "Postgres: Log Review Request",
+      "type": "n8n-nodes-base.postgres",
+      "position": [2000, 420],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (entity_type, entity_id, action, actor, metadata)\n  VALUES ('review_request', $1, 'skipped_spam_guard', 'n8n-workflow-1', $2::jsonb);",
+        "additionalFields": {
+          "queryParams": "={{ [$json.order_id, JSON.stringify({ reason: 'max_requests_per_year', count: $json.request_count_ytd })] }}"
+        }
+      },
+      "id": "node_log_skip",
+      "name": "Postgres: Log Skip (Spam Guard)",
+      "type": "n8n-nodes-base.postgres",
+      "position": [900, 540],
+      "typeVersion": 2,
+      "credentials": { "postgres": { "id": "postgres_cred", "name": "PostgreSQL" } }
+    }
+  ],
+  "connections": {
+    "Webhook: Order Fulfilled": {
+      "main": [
+        [
+          { "node": "Respond 200 OK", "type": "main", "index": 0 },
+          { "node": "Wait: Delivery Delay", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Wait: Delivery Delay": {
+      "main": [[ { "node": "Postgres: Check Customer + Request Count", "type": "main", "index": 0 } ]]
+    },
+    "Postgres: Check Customer + Request Count": {
+      "main": [[ { "node": "IF: Under Request Limit", "type": "main", "index": 0 } ]]
+    },
+    "IF: Under Request Limit": {
+      "main": [
+        [ { "node": "IF: B2B Platform?", "type": "main", "index": 0 } ],
+        [ { "node": "Postgres: Log Skip (Spam Guard)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF: B2B Platform?": {
+      "main": [
+        [ { "node": "Code: Build G2 Review Link", "type": "main", "index": 0 } ],
+        [ { "node": "IF: RU Locale?", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF: RU Locale?": {
+      "main": [
+        [ { "node": "Code: Build Яндекс Review Link", "type": "main", "index": 0 } ],
+        [ { "node": "Code: Build GBP Review Link", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Code: Build G2 Review Link": {
+      "main": [[ { "node": "Code: Merge Order + Platform Data", "type": "main", "index": 0 } ]]
+    },
+    "Code: Build Яндекс Review Link": {
+      "main": [[ { "node": "Code: Merge Order + Platform Data", "type": "main", "index": 0 } ]]
+    },
+    "Code: Build GBP Review Link": {
+      "main": [[ { "node": "Code: Merge Order + Platform Data", "type": "main", "index": 0 } ]]
+    },
+    "Code: Merge Order + Platform Data": {
+      "main": [[
+        { "node": "HTTP: Send Email (Sendgrid Global)", "type": "main", "index": 0 },
+        { "node": "HTTP: Send Email (Unisender RU)", "type": "main", "index": 0 },
+        { "node": "HTTP: Send SMS (SMSC.ru)", "type": "main", "index": 0 },
+        { "node": "HTTP: Send WhatsApp (360dialog)", "type": "main", "index": 0 }
+      ]]
+    },
+    "HTTP: Send Email (Sendgrid Global)": {
+      "main": [[ { "node": "Postgres: Log Review Request", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Send Email (Unisender RU)": {
+      "main": [[ { "node": "Postgres: Log Review Request", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Send SMS (SMSC.ru)": {
+      "main": [[ { "node": "Postgres: Log Review Request", "type": "main", "index": 0 } ]]
+    },
+    "HTTP: Send WhatsApp (360dialog)": {
+      "main": [[ { "node": "Postgres: Log Review Request", "type": "main", "index": 0 } ]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "tags": [{ "name": "reputation" }, { "name": "review-request" }],
+  "meta": {
+    "description": "Post-order review request: routes to correct platform (G2/GBP/Яндекс) by locale+segment, sends via email+SMS+WhatsApp with FTC-compliant disclosure. Anti-spam guard prevents >N requests/year per customer."
+  }
+}

@@ -1,0 +1,309 @@
+{
+  "name": "WF-3: Monthly Payout — Impact + Admitad Statements → Reconcile CRM → Stripe Connect / YooKassa Payout",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "cronExpression", "expression": "0 9 1 * *" }] }
+      },
+      "id": "cron-trigger",
+      "name": "Cron: 1st of Month 09:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [100, 300],
+      "notes": "Runs monthly payout cycle. Can also be triggered manually."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate billing period: previous calendar month\nconst now = new Date();\nconst firstDayCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1);\nconst firstDayPrevMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);\nconst lastDayPrevMonth = new Date(now.getFullYear(), now.getMonth(), 0);\n\nconst startDate = firstDayPrevMonth.toISOString().split('T')[0]; // YYYY-MM-DD\nconst endDate = lastDayPrevMonth.toISOString().split('T')[0];\n\nreturn [{\n  json: {\n    billing_period_start: startDate,\n    billing_period_end: endDate,\n    run_timestamp: now.toISOString(),\n    payout_batch_id: `payout_${startDate.replace(/-/g, '')}`\n  }\n}];"
+      },
+      "id": "calc-billing-period",
+      "name": "Calculate Billing Period (Prev Month)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  p.id as partner_id,\n  p.email,\n  p.first_name,\n  p.last_name,\n  p.network,\n  p.network_partner_id,\n  p.payout_currency,\n  p.country,\n  p.stripe_account_id,\n  p.yookassa_account,\n  p.tax_id,\n  COALESCE(SUM(c.amount), 0) as pending_commissions\nFROM partners p\nJOIN commissions c ON c.partner_id = p.id\nWHERE c.status = 'pending'\n  AND c.created_at >= '{{ $json.billing_period_start }}'\n  AND c.created_at <= '{{ $json.billing_period_end }} 23:59:59'\n  AND p.status = 'active'\nGROUP BY p.id, p.email, p.first_name, p.last_name, p.network, p.network_partner_id, p.payout_currency, p.country, p.stripe_account_id, p.yookassa_account, p.tax_id\nHAVING SUM(c.amount) >= CASE WHEN p.payout_currency = 'RUB' THEN {{ $env.PAYOUT_MINIMUM_RUB || 3500 }} ELSE {{ $env.PAYOUT_MINIMUM_USD || 50 }} END\nORDER BY pending_commissions DESC;"
+      },
+      "id": "fetch-pending-payouts",
+      "name": "Fetch Partners Eligible for Payout",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [540, 300],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.impact.com/Mediapartners/{{ $env.IMPACT_ACCOUNT_SID }}/Conversions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{
+            "name": "Authorization",
+            "value": "=Basic {{ Buffer.from($env.IMPACT_ACCOUNT_SID + ':' + $env.IMPACT_AUTH_TOKEN).toString('base64') }}"
+          }]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "startDate", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }}" },
+            { "name": "endDate", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_end }}" },
+            { "name": "campaignId", "value": "={{ $env.IMPACT_PROGRAM_ID }}" },
+            { "name": "pageSize", "value": "1000" }
+          ]
+        }
+      },
+      "id": "fetch-impact-statement",
+      "name": "Fetch Impact.com Monthly Statement",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 180],
+      "notes": "TODO: verify Impact Conversions API response shape (Conversions[] array). v22+ uses GET /Conversions"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.admitad.com/statistics/actions/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.ADMITAD_ACCESS_TOKEN }}" }]
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "date_start", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }}" },
+            { "name": "date_end", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_end }}" },
+            { "name": "limit", "value": "1000" }
+          ]
+        }
+      },
+      "id": "fetch-admitad-statement",
+      "name": "Fetch Admitad Monthly Statement",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 380],
+      "notes": "Admitad statistics/actions/ endpoint returns action log. Scope: statistics"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reconcile internal DB commissions vs network statements\n// Detect discrepancies and flag for review before paying\nconst dbPartners = $node['Fetch Partners Eligible for Payout'].json || [];\nconst impactData = $node['Fetch Impact.com Monthly Statement'].json || {};\nconst admitadData = $node['Fetch Admitad Monthly Statement'].json || {};\n\n// Build network totals per partner from Impact response\nconst impactByPartner = {};\n(impactData.Conversions || impactData.conversions || []).forEach(conv => {\n  const pid = String(conv.PartnerId || conv.partner_id || '');\n  if (!impactByPartner[pid]) impactByPartner[pid] = 0;\n  impactByPartner[pid] += parseFloat(conv.CommissionAmount || conv.commission || 0);\n});\n\n// Build network totals per partner from Admitad response\nconst admitadByPartner = {};\n(admitadData.results || admitadData.actions || []).forEach(action => {\n  const pid = String(action.publisher_id || action.partner_id || '');\n  if (!admitadByPartner[pid]) admitadByPartner[pid] = 0;\n  admitadByPartner[pid] += parseFloat(action.payment || action.commission || 0);\n});\n\nconst payoutList = [];\n\nfor (const partner of (Array.isArray(dbPartners) ? dbPartners : [dbPartners])) {\n  const dbAmount = parseFloat(partner.pending_commissions || 0);\n  const networkId = String(partner.network_partner_id || '');\n  const networkAmount = partner.network === 'impact'\n    ? (impactByPartner[networkId] || 0)\n    : (admitadByPartner[networkId] || 0);\n\n  // Reconciliation tolerance: 5%\n  const discrepancy = Math.abs(dbAmount - networkAmount);\n  const tolerance = dbAmount * 0.05;\n  const reconciled = networkAmount === 0 || discrepancy <= tolerance;\n\n  payoutList.push({\n    ...partner,\n    db_amount: dbAmount,\n    network_amount: networkAmount,\n    final_payout_amount: reconciled ? dbAmount : Math.min(dbAmount, networkAmount),\n    reconciled,\n    discrepancy_pct: networkAmount > 0 ? ((discrepancy / networkAmount) * 100).toFixed(1) : null,\n    needs_manual_review: !reconciled && discrepancy > tolerance * 2\n  });\n}\n\nreturn payoutList.map(p => ({ json: p }));"
+      },
+      "id": "reconcile-statements",
+      "name": "Reconcile DB vs Network Statements",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [980, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [{ "value1": "={{ $json.needs_manual_review }}", "value2": false }]
+        }
+      },
+      "id": "if-auto-payable",
+      "name": "IF: Auto-Payable (No Manual Review)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [{
+            "name": "text",
+            "value": "=:warning: *Payout Reconciliation Review Required*\nPartner: {{ $json.email }}\nDB Amount: {{ $json.payout_currency }} {{ $json.db_amount }}\nNetwork Amount: {{ $json.payout_currency }} {{ $json.network_amount }}\nDiscrepancy: {{ $json.discrepancy_pct }}%\nBilling period: {{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }} to {{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_end }}"
+          }]
+        }
+      },
+      "id": "alert-manual-review",
+      "name": "Alert: Manual Review Required (Slack)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1420, 460]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [{ "value1": "={{ $json.payout_currency }}", "operation": "equal", "value2": "RUB" }]
+        }
+      },
+      "id": "route-payout-rail",
+      "name": "Route Payout Rail (Stripe vs YooKassa)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1420, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.stripe.com/v1/transfers",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [{ "name": "Authorization", "value": "=Bearer {{ $env.STRIPE_SECRET_KEY }}" }]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "amount", "value": "={{ Math.round($json.final_payout_amount * 100) }}" },
+            { "name": "currency", "value": "={{ $json.payout_currency.toLowerCase() }}" },
+            { "name": "destination", "value": "={{ $json.stripe_account_id }}" },
+            { "name": "transfer_group", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.payout_batch_id }}" },
+            { "name": "metadata[partner_id]", "value": "={{ $json.partner_id }}" },
+            { "name": "metadata[billing_period]", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }}" },
+            { "name": "metadata[batch_id]", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.payout_batch_id }}" }
+          ]
+        }
+      },
+      "id": "stripe-transfer",
+      "name": "Stripe Connect Transfer (USD/EUR)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1640, 120],
+      "notes": "Stripe Connect transfer. Fee: 0.25% of transfer (2026). Requires destination = stripe_account_id."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.yookassa.ru/v3/payouts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Basic {{ Buffer.from($env.YOOKASSA_SHOP_ID + ':' + $env.YOOKASSA_SECRET_KEY).toString('base64') }}" },
+            { "name": "Idempotence-Key", "value": "={{ $node['Calculate Billing Period (Prev Month)'].json.payout_batch_id }}_{{ $json.partner_id }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "amount", "value": "={ \"value\": \"{{ $json.final_payout_amount.toFixed(2) }}\", \"currency\": \"RUB\" }" },
+            { "name": "payout_destination_data", "value": "={ \"type\": \"yoo_money\", \"account_number\": \"{{ $json.yookassa_account }}\" }" },
+            { "name": "description", "value": "=Affiliate commission {{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }} partner {{ $json.email }}" },
+            { "name": "metadata", "value": "={ \"partner_id\": \"{{ $json.partner_id }}\", \"batch_id\": \"{{ $node['Calculate Billing Period (Prev Month)'].json.payout_batch_id }}\" }" }
+          ]
+        }
+      },
+      "id": "yookassa-payout",
+      "name": "YooKassa Payout (RUB)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1640, 280],
+      "notes": "YooKassa v3 /payouts. Idempotence-Key prevents double-pay. Fee: 3.5% (2026). Requires payouts product enabled in YooKassa dashboard."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH payout_record AS (\n  INSERT INTO payouts (\n    partner_id, batch_id, amount, currency, network,\n    payment_rail, external_payout_id, status, billing_period_start, billing_period_end, created_at\n  ) VALUES (\n    {{ $json.partner_id }},\n    '{{ $node[\"Calculate Billing Period (Prev Month)\"].json.payout_batch_id }}',\n    {{ $json.final_payout_amount }},\n    '{{ $json.payout_currency }}',\n    '{{ $json.network }}',\n    '{{ $json.payout_currency === \"RUB\" ? \"yookassa\" : \"stripe\" }}',\n    '{{ $json.payout_currency === \"RUB\" ? $node[\"YooKassa Payout (RUB)\"].json.id : $node[\"Stripe Connect Transfer (USD/EUR)\"].json.id }}',\n    'processing',\n    '{{ $node[\"Calculate Billing Period (Prev Month)\"].json.billing_period_start }}',\n    '{{ $node[\"Calculate Billing Period (Prev Month)\"].json.billing_period_end }}',\n    NOW()\n  ) RETURNING id\n)\nUPDATE commissions SET status = 'paid', paid_at = NOW()\nWHERE partner_id = {{ $json.partner_id }}\n  AND status = 'pending'\n  AND created_at >= '{{ $node[\"Calculate Billing Period (Prev Month)\"].json.billing_period_start }}'\n  AND created_at <= '{{ $node[\"Calculate Billing Period (Prev Month)\"].json.billing_period_end }} 23:59:59';"
+      },
+      "id": "record-payout-db",
+      "name": "Record Payout + Mark Commissions Paid",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1860, 200],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.FROM_EMAIL }}",
+        "fromName": "={{ $env.FROM_NAME }}",
+        "toEmail": "={{ $json.email }}",
+        "subject": "=Your {{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }} Commission Payout is Processing",
+        "emailType": "html",
+        "message": "<!DOCTYPE html><html><body style='font-family:sans-serif;max-width:600px;margin:0 auto'>\n<h2>Commission Payout Initiated</h2>\n<p>Hi {{ $json.first_name }},</p>\n<p>Your commission payout for <strong>{{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }}</strong> to <strong>{{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_end }}</strong> is now processing.</p>\n<table style='width:100%;border-collapse:collapse'>\n  <tr><td style='padding:8px;background:#f5f5f5'><strong>Amount</strong></td><td style='padding:8px'>{{ $json.payout_currency }} {{ $json.final_payout_amount.toFixed(2) }}</td></tr>\n  <tr><td style='padding:8px'><strong>Payment Rail</strong></td><td style='padding:8px'>{{ $json.payout_currency === 'RUB' ? 'ЮКасса' : 'Stripe Connect' }}</td></tr>\n  <tr><td style='padding:8px;background:#f5f5f5'><strong>Expected Arrival</strong></td><td style='padding:8px'>{{ $json.payout_currency === 'RUB' ? '1-3 business days' : '2-5 business days' }}</td></tr>\n</table>\n<p>View your full earnings history: <a href='{{ $env.PORTAL_BASE_URL }}'>Partner Portal</a></p>\n<p>Questions? Email partners@yourcompany.com</p>\n</body></html>"
+      },
+      "id": "send-payout-email",
+      "name": "Send Payout Notification Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [2080, 200],
+      "credentials": { "smtp": { "id": "smtp-main", "name": "SMTP Main" } }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) as total_partners_paid,\n  SUM(amount) as total_payout_usd_equiv,\n  SUM(CASE WHEN currency = 'RUB' THEN 1 ELSE 0 END) as rub_payouts,\n  SUM(CASE WHEN currency != 'RUB' THEN 1 ELSE 0 END) as usd_payouts\nFROM payouts\nWHERE batch_id = '{{ $node[\"Calculate Billing Period (Prev Month)\"].json.payout_batch_id }}';"
+      },
+      "id": "batch-summary",
+      "name": "Fetch Batch Summary Stats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2300, 300],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [{
+            "name": "text",
+            "value": "=:white_check_mark: *Monthly Payout Batch Complete*\nBatch: {{ $node['Calculate Billing Period (Prev Month)'].json.payout_batch_id }}\nPeriod: {{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_start }} → {{ $node['Calculate Billing Period (Prev Month)'].json.billing_period_end }}\nPartners Paid: {{ $json.total_partners_paid }}\nTotal Disbursed: {{ $json.total_payout_usd_equiv }}\nUSD/EUR payouts (Stripe): {{ $json.usd_payouts }}\nRUB payouts (YooKassa): {{ $json.rub_payouts }}"
+          }]
+        }
+      },
+      "id": "slack-batch-summary",
+      "name": "Slack: Batch Complete Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2520, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (entity_type, entity_id, action, actor, details, created_at)\nVALUES ('payout_batch', '{{ $node[\"Calculate Billing Period (Prev Month)\"].json.payout_batch_id }}', 'BATCH_COMPLETE', 'n8n-wf3',\n  '{{ JSON.stringify({total_partners: $json.total_partners_paid, total_amount: $json.total_payout_usd_equiv}) }}', NOW());"
+      },
+      "id": "audit-batch",
+      "name": "Audit Log: Batch Complete",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2740, 300],
+      "credentials": { "postgres": { "id": "pg-affiliate", "name": "Affiliate DB" } }
+    }
+  ],
+  "connections": {
+    "Cron: 1st of Month 09:00 UTC": { "main": [[{ "node": "Calculate Billing Period (Prev Month)", "type": "main", "index": 0 }]] },
+    "Calculate Billing Period (Prev Month)": { "main": [[{ "node": "Fetch Partners Eligible for Payout", "type": "main", "index": 0 }]] },
+    "Fetch Partners Eligible for Payout": {
+      "main": [[
+        { "node": "Fetch Impact.com Monthly Statement", "type": "main", "index": 0 },
+        { "node": "Fetch Admitad Monthly Statement", "type": "main", "index": 0 }
+      ]]
+    },
+    "Fetch Impact.com Monthly Statement": { "main": [[{ "node": "Reconcile DB vs Network Statements", "type": "main", "index": 0 }]] },
+    "Fetch Admitad Monthly Statement": { "main": [[{ "node": "Reconcile DB vs Network Statements", "type": "main", "index": 0 }]] },
+    "Reconcile DB vs Network Statements": { "main": [[{ "node": "IF: Auto-Payable (No Manual Review)", "type": "main", "index": 0 }]] },
+    "IF: Auto-Payable (No Manual Review)": {
+      "main": [
+        [{ "node": "Route Payout Rail (Stripe vs YooKassa)", "type": "main", "index": 0 }],
+        [{ "node": "Alert: Manual Review Required (Slack)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Route Payout Rail (Stripe vs YooKassa)": {
+      "main": [
+        [{ "node": "YooKassa Payout (RUB)", "type": "main", "index": 0 }],
+        [{ "node": "Stripe Connect Transfer (USD/EUR)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Stripe Connect Transfer (USD/EUR)": { "main": [[{ "node": "Record Payout + Mark Commissions Paid", "type": "main", "index": 0 }]] },
+    "YooKassa Payout (RUB)": { "main": [[{ "node": "Record Payout + Mark Commissions Paid", "type": "main", "index": 0 }]] },
+    "Record Payout + Mark Commissions Paid": { "main": [[{ "node": "Send Payout Notification Email", "type": "main", "index": 0 }]] },
+    "Send Payout Notification Email": { "main": [[{ "node": "Fetch Batch Summary Stats", "type": "main", "index": 0 }]] },
+    "Fetch Batch Summary Stats": { "main": [[{ "node": "Slack: Batch Complete Summary", "type": "main", "index": 0 }]] },
+    "Slack: Batch Complete Summary": { "main": [[{ "node": "Audit Log: Batch Complete", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": ["affiliate", "payout", "stripe", "yookassa", "admitad", "impact", "monthly"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

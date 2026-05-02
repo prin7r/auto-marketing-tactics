@@ -1,0 +1,212 @@
+{
+  "name": "PPC: Search Query Miner — Weekly SQR → Claude Haiku 4.5 → Negative KW Harvest",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 6 * * 0" }]
+        }
+      },
+      "id": "node-weekly-trigger",
+      "name": "Weekly Trigger (Sun 06:00 MSK)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fetch Google Ads Search Query Report (last 14 days)\n// GAQL: search_term_view\nconst customerId = $env.GOOGLE_ADS_CUSTOMER_ID;\nconst developerToken = $env.GOOGLE_ADS_DEVELOPER_TOKEN;\n\n// Auth\nconst tokenResp = await $http.request({\n  method: 'POST',\n  url: 'https://oauth2.googleapis.com/token',\n  body: {\n    client_id: $env.GOOGLE_ADS_CLIENT_ID,\n    client_secret: $env.GOOGLE_ADS_CLIENT_SECRET,\n    refresh_token: $env.GOOGLE_ADS_REFRESH_TOKEN,\n    grant_type: 'refresh_token'\n  },\n  json: false,\n  form: true\n});\nconst accessToken = JSON.parse(tokenResp.body).access_token;\n\nconst gaql = `\n  SELECT\n    search_term_view.search_term,\n    search_term_view.status,\n    campaign.id,\n    campaign.name,\n    ad_group.id,\n    ad_group.name,\n    metrics.clicks,\n    metrics.impressions,\n    metrics.cost_micros,\n    metrics.conversions,\n    metrics.conversions_value\n  FROM search_term_view\n  WHERE segments.date DURING LAST_14_DAYS\n    AND metrics.clicks >= 2\n    AND metrics.conversions < 1\n    AND search_term_view.status != 'EXCLUDED'\n  ORDER BY metrics.cost_micros DESC\n  LIMIT 1000\n`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: `https://googleads.googleapis.com/v16/customers/${customerId}/googleAds:search`,\n  headers: {\n    'Authorization': `Bearer ${accessToken}`,\n    'developer-token': developerToken,\n    'Content-Type': 'application/json'\n  },\n  body: JSON.stringify({ query: gaql })\n});\n\nconst data = JSON.parse(resp.body);\nconst terms = (data.results || []).map(r => ({\n  source: 'google',\n  searchTerm: r.searchTermView.searchTerm,\n  campaignId: r.campaign.id,\n  campaignName: r.campaign.name,\n  adGroupId: r.adGroup.id,\n  adGroupName: r.adGroup.name,\n  clicks: r.metrics.clicks || 0,\n  impressions: r.metrics.impressions || 0,\n  costMicros: r.metrics.costMicros || 0,\n  cost: (r.metrics.costMicros || 0) / 1e6,\n  conversions: r.metrics.conversions || 0\n}));\n\nconsole.log(`[SQR_GOOGLE] Fetched ${terms.length} search terms from Google Ads`);\nreturn [{ json: { googleTerms: terms } }];"
+      },
+      "id": "node-fetch-google-sqr",
+      "name": "Fetch Google Ads SQR",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fetch Яндекс.Директ Search Query Report\n// Uses Яндекс.Директ Reports API v5 with SEARCH_QUERY_PERFORMANCE_REPORT\n// TODO: verify — async report requires polling; simplified here with online mode attempt\nconst yadToken = $env.YANDEX_DIRECT_TOKEN;\nconst yadLogin = $env.YANDEX_DIRECT_LOGIN;\nconst campaignIds = ($env.YANDEX_DIRECT_CAMPAIGN_IDS || '').split(',').map(s => parseInt(s.trim())).filter(Boolean);\n\n// Date range: last 14 days\nconst now = new Date();\nconst dateFrom = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);\nconst fmt = d => d.toISOString().slice(0, 10);\n\nconst reportBody = {\n  params: {\n    ReportName: `SQR_${fmt(now)}`,\n    ReportType: 'SEARCH_QUERY_PERFORMANCE_REPORT',\n    DateRangeType: 'CUSTOM_DATE',\n    DateFrom: fmt(dateFrom),\n    DateTo: fmt(now),\n    Format: 'TSV',\n    IncludeVAT: 'NO',\n    FieldNames: [\n      'Date', 'CampaignId', 'CampaignName', 'AdGroupId', 'AdGroupName',\n      'Query', 'Clicks', 'Impressions', 'Cost', 'Conversions'\n    ],\n    SelectionCriteria: {\n      Filter: [\n        { Field: 'CampaignId', Operator: 'IN', Values: campaignIds.map(String) },\n        { Field: 'Clicks', Operator: 'GREATER_THAN_OR_EQUAL_TO', Values: ['2'] },\n        { Field: 'Conversions', Operator: 'LESS_THAN', Values: ['1'] }\n      ]\n    },\n    Page: { Limit: 500 }\n  }\n};\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.direct.yandex.com/json/v5/reports',\n  headers: {\n    'Authorization': `Bearer ${yadToken}`,\n    'Client-Login': yadLogin,\n    'Accept-Language': 'ru',\n    'Content-Type': 'application/json; charset=utf-8',\n    'processingMode': 'online',\n    'returnMoneyInMicros': 'false'\n  },\n  body: JSON.stringify(reportBody)\n});\n\nconst terms = [];\nif (resp.statusCode === 200) {\n  const lines = resp.body.trim().split('\\n');\n  const headers = lines[0].split('\\t');\n  for (let i = 1; i < lines.length; i++) {\n    if (!lines[i] || lines[i].startsWith('Total') || lines[i].startsWith('ReportName')) continue;\n    const vals = lines[i].split('\\t');\n    const row = {};\n    headers.forEach((h, idx) => { row[h] = vals[idx]; });\n    if (!row.Query || row.Query === '--') continue;\n    terms.push({\n      source: 'yandex',\n      searchTerm: row.Query,\n      campaignId: row.CampaignId,\n      campaignName: row.CampaignName,\n      adGroupId: row.AdGroupId,\n      adGroupName: row.AdGroupName,\n      clicks: parseInt(row.Clicks || 0),\n      impressions: parseInt(row.Impressions || 0),\n      cost: parseFloat(row.Cost || 0),\n      conversions: parseFloat(row.Conversions || 0)\n    });\n  }\n}\n\nconsole.log(`[SQR_YANDEX] Fetched ${terms.length} search terms from Яндекс.Директ`);\nreturn [{ json: { yandexTerms: terms } }];"
+      },
+      "id": "node-fetch-yandex-sqr",
+      "name": "Fetch Яндекс.Директ SQR",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 420]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "options": {}
+      },
+      "id": "node-merge-sqr",
+      "name": "Merge SQR Data",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [720, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine and deduplicate search terms from both platforms\nconst items = $input.all();\nconst googleTerms = items[0]?.json?.googleTerms || [];\nconst yandexTerms = items[1]?.json?.yandexTerms || [];\n\nconst allTerms = [...googleTerms, ...yandexTerms];\n\n// Deduplicate by normalized term\nconst seen = new Set();\nconst unique = allTerms.filter(t => {\n  const key = `${t.source}::${t.campaignId}::${t.searchTerm?.toLowerCase().trim()}`;\n  if (seen.has(key)) return false;\n  seen.add(key);\n  return true;\n});\n\n// Sort by cost descending (most expensive irrelevant terms first)\nconst sorted = unique.sort((a, b) => (b.cost || 0) - (a.cost || 0));\n\nconsole.log(`[SQR_MERGE] ${sorted.length} unique terms (Google: ${googleTerms.length}, Яндекс: ${yandexTerms.length})`);\n\n// Batch into groups of 40 for Claude API (cost control)\nconst BATCH_SIZE = 40;\nconst batches = [];\nfor (let i = 0; i < sorted.length; i += BATCH_SIZE) {\n  batches.push(sorted.slice(i, i + BATCH_SIZE));\n}\n\nreturn batches.map((batch, idx) => ({ json: { batch, batchIndex: idx, totalBatches: batches.length, totalTerms: sorted.length } }));"
+      },
+      "id": "node-combine-terms",
+      "name": "Combine + Batch Terms",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Classify search terms using Claude Haiku 4.5\n// Categories: negative_exact, negative_phrase, potential_keyword, brand, irrelevant, informational\nconst { batch, batchIndex, totalBatches } = $json;\n\nconst termsForClassification = batch.map(t => ({\n  id: `${t.source}_${t.campaignId}_${t.searchTerm}`,\n  term: t.searchTerm,\n  platform: t.source,\n  clicks: t.clicks,\n  cost: t.cost\n}));\n\nconst systemPrompt = `You are a PPC (pay-per-click) analyst for a Russian/global e-commerce business.\nYour task: classify search queries from Google Ads and Яндекс.Директ into one of these categories:\n\n- negative_exact: clearly irrelevant (job queries, unrelated products, competitor brand with no buying intent)\n- negative_phrase: contains problematic phrase pattern (\"бесплатно\", \"своими руками\", \"как сделать самому\", \"free\", \"diy\")\n- potential_keyword: shows commercial intent, might be worth adding as a targeted keyword\n- brand: contains our brand name (treat as brand traffic)\n- informational: informational query with zero purchase intent\n- irrelevant: other irrelevant but not worth phrase-negating\n\nRespond ONLY with a JSON array. No markdown, no explanation.\nFormat: [{\"id\": \"...\", \"category\": \"...\", \"reason\": \"1-5 words max\"}]`;\n\nconst userMessage = `Classify these ${termsForClassification.length} search terms:\\n${JSON.stringify(termsForClassification, null, 2)}`;\n\nconst resp = await $http.request({\n  method: 'POST',\n  url: 'https://api.anthropic.com/v1/messages',\n  headers: {\n    'x-api-key': $env.ANTHROPIC_API_KEY,\n    'anthropic-version': '2023-06-01',\n    'content-type': 'application/json'\n  },\n  body: JSON.stringify({\n    model: 'claude-haiku-4-5',\n    messages: [{ role: 'user', content: userMessage }],\n    system: systemPrompt,\n    max_tokens: 2000\n  })\n});\n\nconst aiData = JSON.parse(resp.body);\nlet classifications = [];\ntry {\n  classifications = JSON.parse(aiData.content[0].text);\n} catch (e) {\n  console.error(`[SQR_CLASSIFY] Parse error batch ${batchIndex}:`, e.message);\n  // Fallback: mark all as unclassified\n  classifications = termsForClassification.map(t => ({ id: t.id, category: 'unclassified', reason: 'parse_error' }));\n}\n\n// Join classifications back to original term data\nconst classMap = Object.fromEntries(classifications.map(c => [c.id, c]));\nconst enriched = batch.map(t => {\n  const termId = `${t.source}_${t.campaignId}_${t.searchTerm}`;\n  const cls = classMap[termId] || { category: 'unclassified', reason: 'not_returned' };\n  return { ...t, classification: cls.category, classificationReason: cls.reason };\n});\n\nconsole.log(`[SQR_CLASSIFY] Batch ${batchIndex + 1}/${totalBatches}: classified ${enriched.length} terms`);\n\nreturn enriched.map(t => ({ json: t }));"
+      },
+      "id": "node-claude-classify",
+      "name": "Claude Haiku 4.5: Classify Terms",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1200, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.classification }}",
+              "rightValue": "negative_",
+              "operator": { "type": "string", "operation": "startsWith" }
+            }
+          ]
+        }
+      },
+      "id": "node-filter-negatives",
+      "name": "Filter: Negative KW Only",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [1420, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Add negative keywords to Google Ads\n// TODO: verify — Google Ads API v16 campaign negative keyword creation\nconst customerId = $env.GOOGLE_ADS_CUSTOMER_ID;\nconst developerToken = $env.GOOGLE_ADS_DEVELOPER_TOKEN;\n\nconst tokenResp = await $http.request({\n  method: 'POST',\n  url: 'https://oauth2.googleapis.com/token',\n  body: {\n    client_id: $env.GOOGLE_ADS_CLIENT_ID,\n    client_secret: $env.GOOGLE_ADS_CLIENT_SECRET,\n    refresh_token: $env.GOOGLE_ADS_REFRESH_TOKEN,\n    grant_type: 'refresh_token'\n  },\n  json: false,\n  form: true\n});\nconst accessToken = JSON.parse(tokenResp.body).access_token;\n\nconst googleTerms = $input.all().filter(i => i.json.source === 'google');\nconst results = [];\n\n// Group by campaign to batch operations\nconst byCampaign = {};\ngoogleTerms.forEach(item => {\n  const t = item.json;\n  if (!byCampaign[t.campaignId]) byCampaign[t.campaignId] = [];\n  byCampaign[t.campaignId].push(t);\n});\n\nfor (const [campaignId, terms] of Object.entries(byCampaign)) {\n  const operations = terms.map(t => ({\n    create: {\n      campaign: `customers/${customerId}/campaigns/${campaignId}`,\n      keyword: {\n        text: t.searchTerm.toLowerCase().trim(),\n        matchType: t.classification === 'negative_exact' ? 'EXACT' : 'PHRASE'\n      }\n    }\n  }));\n\n  // Max 2000 operations per mutate call\n  const batches = [];\n  for (let i = 0; i < operations.length; i += 100) {\n    batches.push(operations.slice(i, i + 100));\n  }\n\n  for (const batch of batches) {\n    try {\n      const mutateResp = await $http.request({\n        method: 'POST',\n        url: `https://googleads.googleapis.com/v16/customers/${customerId}/campaignCriteria:mutate`,\n        headers: {\n          'Authorization': `Bearer ${accessToken}`,\n          'developer-token': developerToken,\n          'Content-Type': 'application/json'\n        },\n        body: JSON.stringify({ operations })\n      });\n      results.push({ campaignId, added: batch.length, status: 'ok' });\n    } catch (err) {\n      results.push({ campaignId, added: 0, status: 'error', error: err.message });\n    }\n  }\n}\n\nreturn [{ json: {\n  platform: 'google',\n  totalProcessed: googleTerms.length,\n  results,\n  terms: googleTerms.map(i => i.json)\n} }];"
+      },
+      "id": "node-add-google-negatives",
+      "name": "Add Negatives → Google Ads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1640, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Add negative keywords to Яндекс.Директ\n// Uses adGroups.update to add NegativeKeywords to ad groups\n// TODO: verify — Яндекс.Директ API v5 NegativeKeywords field format\nconst yadToken = $env.YANDEX_DIRECT_TOKEN;\nconst yadLogin = $env.YANDEX_DIRECT_LOGIN;\n\nconst yadTerms = $input.all().filter(i => i.json.source === 'yandex');\nif (yadTerms.length === 0) return [{ json: { platform: 'yandex', totalProcessed: 0, results: [] } }];\n\n// Group by ad group\nconst byGroup = {};\nyadTerms.forEach(item => {\n  const t = item.json;\n  if (!byGroup[t.adGroupId]) byGroup[t.adGroupId] = { name: t.adGroupName, terms: [] };\n  byGroup[t.adGroupId].terms.push(t);\n});\n\nconst results = [];\n\nfor (const [adGroupId, group] of Object.entries(byGroup)) {\n  // First: get current negative keywords for this ad group\n  const getResp = await $http.request({\n    method: 'POST',\n    url: 'https://api.direct.yandex.com/json/v5/adgroups',\n    headers: {\n      'Authorization': `Bearer ${yadToken}`,\n      'Client-Login': yadLogin,\n      'Content-Type': 'application/json; charset=utf-8'\n    },\n    body: JSON.stringify({\n      method: 'get',\n      params: {\n        SelectionCriteria: { Ids: [parseInt(adGroupId)] },\n        FieldNames: ['Id', 'Name', 'NegativeKeywords']\n      }\n    })\n  });\n\n  const groupData = JSON.parse(getResp.body);\n  const adGroup = groupData.result?.AdGroups?.[0];\n  if (!adGroup) {\n    results.push({ adGroupId, status: 'not_found' });\n    continue;\n  }\n\n  const existingNegs = adGroup.NegativeKeywords || [];\n  const existingSet = new Set(existingNegs.map(k => k.toLowerCase().trim()));\n\n  // Яндекс.Директ negative keywords: prepend with '-' for exact, use as-is for phrase\n  // TODO: verify exact negative format for Яндекс.Директ v5\n  const newNegs = group.terms\n    .map(t => t.searchTerm.toLowerCase().trim())\n    .filter(term => !existingSet.has(term));\n\n  if (newNegs.length === 0) {\n    results.push({ adGroupId, status: 'no_new_terms' });\n    continue;\n  }\n\n  const updatedNegs = [...existingNegs, ...newNegs];\n\n  const updateResp = await $http.request({\n    method: 'POST',\n    url: 'https://api.direct.yandex.com/json/v5/adgroups',\n    headers: {\n      'Authorization': `Bearer ${yadToken}`,\n      'Client-Login': yadLogin,\n      'Content-Type': 'application/json; charset=utf-8'\n    },\n    body: JSON.stringify({\n      method: 'update',\n      params: {\n        AdGroups: [{ Id: parseInt(adGroupId), NegativeKeywords: updatedNegs }]\n      }\n    })\n  });\n\n  const updateData = JSON.parse(updateResp.body);\n  results.push({\n    adGroupId,\n    groupName: group.name,\n    addedCount: newNegs.length,\n    status: updateData.error ? 'error' : 'ok',\n    error: updateData.error?.errorDetail\n  });\n}\n\nreturn [{ json: {\n  platform: 'yandex',\n  totalProcessed: yadTerms.length,\n  results,\n  terms: yadTerms.map(i => i.json)\n} }];"
+      },
+      "id": "node-add-yandex-negatives",
+      "name": "Add Negatives → Яндекс.Директ",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1640, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log all negative keyword operations to PostgreSQL\nconst { Client } = require('pg');\nconst client = new Client({ connectionString: $env.PG_CONNECTION_STRING });\nawait client.connect();\n\nconst now = new Date().toISOString();\nconst inserts = [];\n\nfor (const item of $input.all()) {\n  const d = item.json;\n  if (!d.terms) continue;\n  for (const term of d.terms) {\n    inserts.push(\n      client.query(\n        `INSERT INTO audit_log\n          (event_time, entity_type, entity_id, entity_name, platform, action, old_value, new_value, trigger_source, metadata)\n         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\n         ON CONFLICT DO NOTHING`,\n        [\n          now, 'negative_keyword', null, term.searchTerm, term.source,\n          'add_negative_keyword', null,\n          JSON.stringify({ matchType: term.classification }),\n          'workflow-3-sqr-miner',\n          JSON.stringify({\n            campaignId: term.campaignId, adGroupId: term.adGroupId,\n            clicks: term.clicks, cost: term.cost,\n            classification: term.classification, reason: term.classificationReason\n          })\n        ]\n      )\n    );\n  }\n}\n\nawait Promise.all(inserts);\nawait client.end();\n\nreturn $input.all();"
+      },
+      "id": "node-log-negatives",
+      "name": "Log Negatives to PostgreSQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1880, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst allTerms = items.flatMap(i => i.json.terms || []);\nconst googleData = items.find(i => i.json.platform === 'google')?.json || {};\nconst yadData = items.find(i => i.json.platform === 'yandex')?.json || {};\n\nconst ts = new Date().toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' });\nconst msg = [\n  `🔍 <b>Search Query Mining</b> — ${ts}`,\n  ``,\n  `Обработано поисковых запросов: <b>${allTerms.length}</b>`,\n  `  📌 Google: ${googleData.totalProcessed || 0} → минус-слов добавлено`,\n  `  📌 Яндекс: ${yadData.totalProcessed || 0} → минус-слов добавлено`,\n  ``,\n  `Топ-5 минус-слов (по расходу):`,\n  ...allTerms.slice(0, 5).map(t => `  • [${t.source}] \"${t.searchTerm}\" — ${t.cost?.toFixed(0)}₽/$ (${t.classification})`)\n].join('\\n');\n\nreturn [{ json: { message: msg } }];"
+      },
+      "id": "node-build-sqr-notify",
+      "name": "Build SQR Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2100, 300]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": { "parse_mode": "HTML" }
+      },
+      "id": "node-telegram-sqr",
+      "name": "Telegram: SQR Report",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2320, 300]
+    }
+  ],
+  "connections": {
+    "Weekly Trigger (Sun 06:00 MSK)": {
+      "main": [
+        [
+          { "node": "Fetch Google Ads SQR", "type": "main", "index": 0 },
+          { "node": "Fetch Яндекс.Директ SQR", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Fetch Google Ads SQR": {
+      "main": [
+        [{ "node": "Merge SQR Data", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fetch Яндекс.Директ SQR": {
+      "main": [
+        [{ "node": "Merge SQR Data", "type": "main", "index": 1 }]
+      ]
+    },
+    "Merge SQR Data": {
+      "main": [
+        [{ "node": "Combine + Batch Terms", "type": "main", "index": 0 }]
+      ]
+    },
+    "Combine + Batch Terms": {
+      "main": [
+        [{ "node": "Claude Haiku 4.5: Classify Terms", "type": "main", "index": 0 }]
+      ]
+    },
+    "Claude Haiku 4.5: Classify Terms": {
+      "main": [
+        [{ "node": "Filter: Negative KW Only", "type": "main", "index": 0 }]
+      ]
+    },
+    "Filter: Negative KW Only": {
+      "main": [
+        [
+          { "node": "Add Negatives → Google Ads", "type": "main", "index": 0 },
+          { "node": "Add Negatives → Яндекс.Директ", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Add Negatives → Google Ads": {
+      "main": [
+        [{ "node": "Log Negatives to PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "Add Negatives → Яндекс.Директ": {
+      "main": [
+        [{ "node": "Log Negatives to PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Negatives to PostgreSQL": {
+      "main": [
+        [{ "node": "Build SQR Summary", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build SQR Summary": {
+      "main": [
+        [{ "node": "Telegram: SQR Report", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow"
+  },
+  "tags": [{ "name": "ppc" }, { "name": "negative-keywords" }, { "name": "search-query-mining" }, { "name": "claude-ai" }],
+  "meta": {
+    "templateId": "ppc-dual-stack-sqr-miner-v1"
+  }
+}

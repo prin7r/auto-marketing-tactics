@@ -1,0 +1,195 @@
+version: "3.8"
+
+# Programmatic RTB — Local development stack
+# Blueprint: V12 Performance-Programmatic Hybrid (DV360 + MyTarget + n8n)
+# Production: deploy n8n + ClickHouse on dedicated server; use managed Postgres (Supabase/PlanetScale)
+
+services:
+
+  # ─── n8n Workflow Engine ──────────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: rtb-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-0.0.0.0}
+      - N8N_PORT=${N8N_PORT:-5678}
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - N8N_BASIC_AUTH_ACTIVE=${N8N_BASIC_AUTH_ACTIVE:-true}
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=Europe/Moscow
+      - TZ=Europe/Moscow
+      # DB backend for n8n (use postgres for queue mode in production)
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=n8n
+      - DB_POSTGRESDB_USER=postgres
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      # --- DSP credentials (passed to n8n Code nodes via $env) ---
+      - DV360_SERVICE_ACCOUNT_JSON=${DV360_SERVICE_ACCOUNT_JSON}
+      - DV360_ADVERTISER_ID=${DV360_ADVERTISER_ID}
+      - TTD_API_KEY=${TTD_API_KEY}
+      - TTD_ADVERTISER_ID=${TTD_ADVERTISER_ID}
+      - MYTARGET_CLIENT_ID=${MYTARGET_CLIENT_ID}
+      - MYTARGET_CLIENT_SECRET=${MYTARGET_CLIENT_SECRET}
+      - MYTARGET_REFRESH_TOKEN=${MYTARGET_REFRESH_TOKEN}
+      - MYTARGET_CAMPAIGN_ID=${MYTARGET_CAMPAIGN_ID}
+      # --- CDP / Identity ---
+      - SEGMENT_WRITE_KEY=${SEGMENT_WRITE_KEY}
+      - SEGMENT_WEBHOOK_SECRET=${SEGMENT_WEBHOOK_SECRET}
+      - LIVERAMP_ATS_PLACEMENT_ID=${LIVERAMP_ATS_PLACEMENT_ID}
+      - UID2_OPERATOR_KEY=${UID2_OPERATOR_KEY}
+      # --- Attribution ---
+      - ROCKERBOX_API_KEY=${ROCKERBOX_API_KEY}
+      - ROCKERBOX_ACCOUNT_ID=${ROCKERBOX_ACCOUNT_ID}
+      - APPSFLYER_API_TOKEN=${APPSFLYER_API_TOKEN}
+      # --- Verification ---
+      - DOUBLEVERIFY_API_KEY=${DOUBLEVERIFY_API_KEY}
+      - DOUBLEVERIFY_WEBHOOK_SECRET=${DOUBLEVERIFY_WEBHOOK_SECRET}
+      # --- ClickHouse connection ---
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=8123
+      - CLICKHOUSE_DB=rtb
+      - CLICKHOUSE_USER=default
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:-clickhouse}
+      # --- Notifications ---
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL}
+      # --- AI ---
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n-workflows:/home/node/workflows:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - rtb-net
+
+  # ─── PostgreSQL — campaign metadata, alerts, audit log ───────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: rtb-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_MULTIPLE_DATABASES: "rtb,n8n"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql
+      - ./sql/002-views.sql:/docker-entrypoint-initdb.d/002-views.sql
+      - ./scripts/pg-init-multiple-dbs.sh:/docker-entrypoint-initdb.d/000-multiple-dbs.sh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rtb-net
+
+  # ─── ClickHouse — bid-log store (bid_requests, impressions, conversions) ─────
+  clickhouse:
+    image: clickhouse/clickhouse-server:24-alpine
+    container_name: rtb-clickhouse
+    restart: unless-stopped
+    ports:
+      - "8123:8123"   # HTTP interface
+      - "9000:9000"   # native TCP
+    environment:
+      CLICKHOUSE_DB: rtb
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - rtb-net
+
+  # ─── Redis — frequency state, dedup fingerprints, audit cache ────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: rtb-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-redis}"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redis}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rtb-net
+
+  # ─── Grafana — operational dashboards (CPM, pacing, brand-safety) ────────────
+  grafana:
+    image: grafana/grafana:10-ubuntu
+    container_name: rtb-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - clickhouse
+      - postgres
+    networks:
+      - rtb-net
+
+  # ─── ClickHouse Keeper (optional — for replicated tables in production) ───────
+  # Uncomment below for production HA setup
+  # keeper:
+  #   image: clickhouse/clickhouse-keeper:24-alpine
+  #   container_name: rtb-keeper
+  #   networks:
+  #     - rtb-net
+
+volumes:
+  n8n_data:
+  postgres_data:
+  clickhouse_data:
+  clickhouse_logs:
+  redis_data:
+  grafana_data:
+
+networks:
+  rtb-net:
+    driver: bridge

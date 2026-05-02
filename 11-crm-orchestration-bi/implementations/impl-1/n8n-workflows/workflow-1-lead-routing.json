@@ -1,0 +1,441 @@
+{
+  "name": "CRM — 1. Lead Routing (enrich → score → assign)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-inbound",
+        "responseMode": "onReceived",
+        "responseData": "{ \"status\": \"accepted\", \"leadId\": \"{{ $json.id }}\" }",
+        "options": {}
+      },
+      "id": "webhook-lead-in",
+      "name": "Webhook — Lead Inbound",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "crm-lead-inbound-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalise inbound lead from any source (HubSpot/amoCRM/Bitrix24/form)\n// Returns unified lead object\nconst body = $input.first().json;\n\n// Detect source by payload shape\nlet source = 'unknown';\nlet lead = {};\n\nif (body.subscriptionType && body.objectId) {\n  // HubSpot v3 contact.creation webhook\n  source = 'hubspot';\n  lead = {\n    externalId: String(body.objectId),\n    source: 'hubspot',\n    email: body.propertyValue || '',\n    createdAt: new Date(body.occurredAt).toISOString(),\n    portalId: body.portalId,\n    rawPayload: body\n  };\n} else if (body.account && body.leads && body.leads.add) {\n  // amoCRM v4 lead webhook\n  source = 'amocrm';\n  const l = body.leads.add[0];\n  const cfEmail = (l.custom_fields_values || []).find(f => f.field_id == parseInt(process.env.AMOCRM_CF_EMAIL || '1001'));\n  const cfPhone = (l.custom_fields_values || []).find(f => f.field_id == parseInt(process.env.AMOCRM_CF_PHONE || '1002'));\n  const cfInn   = (l.custom_fields_values || []).find(f => f.field_id == parseInt(process.env.AMOCRM_CF_INN || '1003'));\n  lead = {\n    externalId: String(l.id),\n    source: 'amocrm',\n    name: l.name,\n    email: cfEmail ? cfEmail.values[0].value : '',\n    phone: cfPhone ? cfPhone.values[0].value : '',\n    inn: cfInn ? cfInn.values[0].value : '',\n    statusId: l.status_id,\n    pipelineId: l.pipeline_id,\n    responsibleUserId: l.responsible_user_id,\n    createdAt: new Date(l.created_at * 1000).toISOString(),\n    subdomain: body.account.subdomain,\n    rawPayload: body\n  };\n} else if (body.event && body.data && body.data.FIELDS) {\n  // Bitrix24 ONCRMLEADADD webhook\n  source = 'bitrix24';\n  const f = body.data.FIELDS;\n  lead = {\n    externalId: String(f.ID),\n    source: 'bitrix24',\n    name: [f.NAME, f.LAST_NAME].filter(Boolean).join(' '),\n    email: (f.EMAIL && f.EMAIL[0]) ? f.EMAIL[0].VALUE : '',\n    phone: (f.PHONE && f.PHONE[0]) ? f.PHONE[0].VALUE : '',\n    inn: f.UF_CRM_INN || '',\n    sourceId: f.SOURCE_ID,\n    domain: body.auth ? body.auth.domain : '',\n    createdAt: new Date(parseInt(body.ts) * 1000).toISOString(),\n    rawPayload: body\n  };\n} else if (body.email) {\n  // Generic form submission\n  source = 'form';\n  lead = {\n    externalId: `form-${Date.now()}`,\n    source: 'form',\n    email: body.email,\n    firstName: body.first_name || body.firstName || '',\n    lastName: body.last_name || body.lastName || '',\n    company: body.company || '',\n    phone: body.phone || '',\n    website: body.website || '',\n    inn: body.inn || '',\n    utmSource: body.utm_source || '',\n    utmCampaign: body.utm_campaign || '',\n    createdAt: new Date().toISOString(),\n    rawPayload: body\n  };\n}\n\nif (!lead.email && !lead.phone) {\n  throw new Error(`[LEAD_ROUTING] Cannot normalise lead from source=${source}: no email or phone`);\n}\n\nreturn [{ json: { ...lead, market: lead.inn ? 'ru' : 'global' } }];"
+      },
+      "id": "normalise-lead",
+      "name": "Normalise Lead Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO leads (external_id, source, email, phone, inn, company, name, market, raw_payload, status, created_at)\nVALUES (\n  '{{ $json.externalId }}',\n  '{{ $json.source }}',\n  '{{ $json.email }}',\n  '{{ $json.phone }}',\n  '{{ $json.inn }}',\n  '{{ $json.company }}',\n  '{{ $json.name }}',\n  '{{ $json.market }}',\n  '{{ JSON.stringify($json.rawPayload) }}'::jsonb,\n  'new',\n  '{{ $json.createdAt }}'\n)\nON CONFLICT (external_id, source) DO UPDATE\n  SET status = EXCLUDED.status, updated_at = NOW()\nRETURNING id, external_id, email, market;",
+        "options": {}
+      },
+      "id": "upsert-lead-db",
+      "name": "Upsert Lead → Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 300],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "check-market",
+              "leftValue": "={{ $('normalise-lead').item.json.market }}",
+              "rightValue": "ru",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "branch-market",
+      "name": "RU or Global market?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "url": "={{ 'https://focus-api.kontur.ru/api3/req?inn=' + $('normalise-lead').item.json.inn + '&key=' + $env.KONTUR_FOKUS_API_KEY }}",
+        "sendQuery": false,
+        "options": { "timeout": 10000 }
+      },
+      "id": "enrich-kontur",
+      "name": "Enrich → Kontur.Fokus (RU)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 200]
+    },
+    {
+      "parameters": {
+        "url": "=https://person.clearbit.com/v2/combined/find",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "email", "value": "={{ $('normalise-lead').item.json.email }}" }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.CLEARBIT_API_KEY }}" }
+          ]
+        },
+        "options": { "timeout": 10000 }
+      },
+      "id": "enrich-clearbit",
+      "name": "Enrich → Clearbit (Global)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge lead + enrichment into scoring payload\nconst lead = $('normalise-lead').item.json;\nconst isRu = lead.market === 'ru';\nconst enrichRaw = $input.first().json;\n\nlet enriched = {\n  email: lead.email,\n  phone: lead.phone,\n  inn: lead.inn,\n  market: lead.market,\n  source: lead.source,\n  externalId: lead.externalId,\n  leadDbId: $('upsert-lead-db').item.json.id\n};\n\nif (isRu && enrichRaw.items && enrichRaw.items[0]) {\n  // Kontur.Fokus response shape\n  const co = enrichRaw.items[0].FNS && enrichRaw.items[0].FNS.ul;\n  enriched.companyName       = co ? co.legalName : '';\n  enriched.inn               = enrichRaw.items[0].inn || lead.inn;\n  enriched.employeeCount     = co && co.employees ? co.employees.count : null;\n  enriched.revenueRub        = co && co.finance ? co.finance.revenue : null;\n  enriched.okvedMain         = co && co.okved ? co.okved.code : '';\n  enriched.registrationDate  = co ? co.registrationDate : null;\n  enriched.isActive          = !!(co && !co.liquidationDate);\n} else if (!isRu && enrichRaw.person) {\n  // Clearbit combined response\n  const p = enrichRaw.person;\n  const c = enrichRaw.company || {};\n  enriched.firstName         = p.name ? p.name.givenName : '';\n  enriched.lastName          = p.name ? p.name.familyName : '';\n  enriched.title             = p.employment ? p.employment.title : '';\n  enriched.seniority         = p.employment ? p.employment.seniority : '';\n  enriched.companyName       = c.name || '';\n  enriched.employeeCount     = c.metrics ? c.metrics.employees : null;\n  enriched.revenueUsd        = c.metrics ? c.metrics.annualRevenue : null;\n  enriched.industry          = c.category ? c.category.industry : '';\n  enriched.fundingTotal      = c.metrics ? c.metrics.raised : null;\n  enriched.linkedinHandle    = p.linkedin ? p.linkedin.handle : '';\n  enriched.twitterHandle     = p.twitter ? p.twitter.handle : '';\n  enriched.technologies      = (c.tech || []).join(', ');\n}\n\nreturn [{ json: enriched }];"
+      },
+      "id": "merge-enrichment",
+      "name": "Merge Enrichment Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Composite Lead Scoring — firmographic × behavioral × intent\n// Returns score 0–100 + tier (hot/warm/cold)\nconst d = $input.first().json;\n\nlet score = 0;\nconst reasons = [];\n\n// ── FIRMOGRAPHIC (max 40 pts) ────────────────────────────────────────────────\n\n// Employee count\nconst emp = d.employeeCount || 0;\nif (emp >= 200)        { score += 15; reasons.push('enterprise (200+ emp)'); }\nelse if (emp >= 50)    { score += 10; reasons.push('mid-market (50–200 emp)'); }\nelse if (emp >= 10)    { score += 5;  reasons.push('smb (10–50 emp)'); }\n\n// Revenue (RU: rub; Global: usd)\nconst rev = d.revenueRub || d.revenueUsd || 0;\nif (rev >= 1_000_000_000 || rev >= 10_000_000) { score += 15; reasons.push('high revenue'); }\nelse if (rev >= 100_000_000 || rev >= 1_000_000) { score += 8; reasons.push('mid revenue'); }\nelse if (rev > 0)      { score += 3;  reasons.push('low revenue'); }\n\n// Industry fit (B2B SaaS ideal customers)\nconst goodIndustries = ['technology', 'software', 'saas', 'financial services',\n  'healthcare', 'it', 'информационные технологии', 'финансы', 'медицина'];\nconst industryLower = (d.industry || d.okvedMain || '').toLowerCase();\nif (goodIndustries.some(i => industryLower.includes(i))) {\n  score += 10;\n  reasons.push('target industry');\n}\n\n// ── ROLE / TITLE (max 25 pts) ─────────────────────────────────────────────────\nconst title = (d.title || '').toLowerCase();\nconst seniorTitles = ['cto', 'ceo', 'cio', 'vp', 'head of', 'director', 'chief'];\nconst midTitles    = ['manager', 'lead', 'principal', 'architect', 'engineer'];\n\nif (seniorTitles.some(t => title.includes(t))) {\n  score += 25;\n  reasons.push('c-level/vp decision maker');\n} else if (midTitles.some(t => title.includes(t))) {\n  score += 15;\n  reasons.push('mid-level influencer');\n} else if (title) {\n  score += 5;\n  reasons.push('known role');\n}\n\n// ── BEHAVIORAL (max 25 pts) ───────────────────────────────────────────────────\nconst source = (d.source || '').toLowerCase();\nconst highIntentSources = ['demo_request', 'pricing_page', 'contact_sales', 'trial'];\nconst midIntentSources  = ['webinar', 'case_study', 'ebook', 'form'];\n\nif (highIntentSources.some(s => source.includes(s))) {\n  score += 25;\n  reasons.push('high-intent action');\n} else if (midIntentSources.some(s => source.includes(s))) {\n  score += 15;\n  reasons.push('mid-intent action');\n} else {\n  score += 5;\n  reasons.push('passive inbound');\n}\n\n// ── BONUSES ───────────────────────────────────────────────────────────────────\nif (d.fundingTotal > 5_000_000) { score += 5;  reasons.push('funded company'); }\nif (d.technologies && d.technologies.includes('salesforce')) {\n  score += 3; reasons.push('uses Salesforce (expansion opp)');\n}\nif (d.isActive === false) { score = Math.max(0, score - 20); reasons.push('inactive company penalty'); }\n\n// Clamp 0–100\nscore = Math.min(100, Math.max(0, score));\n\nconst tier = score >= 70 ? 'hot' : score >= 45 ? 'warm' : 'cold';\n\nreturn [{ json: { ...d, score, tier, scoreReasons: reasons } }];"
+      },
+      "id": "score-lead",
+      "name": "Score Lead (composite)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE leads SET\n  score = {{ $json.score }},\n  tier = '{{ $json.tier }}',\n  company_name = '{{ $json.companyName }}',\n  employee_count = {{ $json.employeeCount || 'NULL' }},\n  enrichment_data = '{{ JSON.stringify($json) }}'::jsonb,\n  status = 'scored',\n  updated_at = NOW()\nWHERE id = {{ $json.leadDbId }}\nRETURNING id, score, tier;",
+        "options": {}
+      },
+      "id": "save-score",
+      "name": "Save Score → Postgres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 300],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, name, crm_user_id, active_lead_count, crm_type\nFROM sales_reps\nWHERE is_active = true\n  AND crm_type = '{{ $('normalise-lead').item.json.market === 'ru' ? 'amocrm' : 'hubspot' }}'\nORDER BY active_lead_count ASC, last_assignment_at ASC\nLIMIT 1;",
+        "options": {}
+      },
+      "id": "pick-rep-round-robin",
+      "name": "Pick Rep (round-robin by load)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2020, 300],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "check-crm-type",
+              "leftValue": "={{ $json.crm_type }}",
+              "rightValue": "hubspot",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "branch-crm",
+      "name": "Route to CRM?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2240, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.HUBSPOT_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "properties",
+              "value": "={{ JSON.stringify({ email: $('score-lead').item.json.email, firstname: $('score-lead').item.json.firstName || '', lastname: $('score-lead').item.json.lastName || '', company: $('score-lead').item.json.companyName || '', phone: $('score-lead').item.json.phone || '', jobtitle: $('score-lead').item.json.title || '', hs_lead_status: 'NEW', hubspot_owner_id: $('pick-rep-round-robin').item.json.crm_user_id, lead_score_custom: $('score-lead').item.json.score, lead_tier: $('score-lead').item.json.tier }) }}"
+            }
+          ]
+        },
+        "options": { "timeout": 10000 }
+      },
+      "id": "create-hubspot-contact",
+      "name": "Create HubSpot Contact (v3)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2460, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.AMOCRM_SUBDOMAIN }}.amocrm.ru/api/v4/leads",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.AMOCRM_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "",
+              "value": "={{ JSON.stringify([{ name: ($('score-lead').item.json.companyName || $('score-lead').item.json.email) + ' — inbound', pipeline_id: parseInt($env.AMOCRM_PIPELINE_ID), status_id: parseInt($env.AMOCRM_STATUS_NEW), responsible_user_id: parseInt($('pick-rep-round-robin').item.json.crm_user_id), _embedded: { contacts: [{ first_name: $('score-lead').item.json.firstName || '', last_name: $('score-lead').item.json.lastName || '', custom_fields_values: [{ field_id: parseInt($env.AMOCRM_CF_EMAIL), values: [{ value: $('score-lead').item.json.email }] }, { field_id: parseInt($env.AMOCRM_CF_SCORE), values: [{ value: String($('score-lead').item.json.score) }] }] }] } }]) }}"
+            }
+          ]
+        },
+        "options": { "timeout": 10000 }
+      },
+      "id": "create-amocrm-lead",
+      "name": "Create amoCRM Lead (v4)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2460, 400]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE leads SET\n  status = 'assigned',\n  assigned_to_rep_id = {{ $('pick-rep-round-robin').item.json.id }},\n  crm_type = '{{ $('pick-rep-round-robin').item.json.crm_type }}',\n  sla_deadline = NOW() + INTERVAL '{{ $env.LEAD_SLA_MINUTES || 60 }} minutes',\n  updated_at = NOW()\nWHERE id = {{ $('score-lead').item.json.leadDbId }};\n\nUPDATE sales_reps SET\n  active_lead_count = active_lead_count + 1,\n  last_assignment_at = NOW()\nWHERE id = {{ $('pick-rep-round-robin').item.json.id }};",
+        "options": {}
+      },
+      "id": "update-assignment",
+      "name": "Record Assignment + SLA",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2700, 300],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "hot-check",
+              "leftValue": "={{ $('score-lead').item.json.tier }}",
+              "rightValue": "hot",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-hot",
+      "name": "Is Hot Lead?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2920, 300]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=🔥 HOT LEAD (score={{ $('score-lead').item.json.score }})\n\n👤 {{ $('score-lead').item.json.firstName }} {{ $('score-lead').item.json.lastName }}\n🏢 {{ $('score-lead').item.json.companyName }}\n📧 {{ $('score-lead').item.json.email }}\n📊 Tier: {{ $('score-lead').item.json.tier }}\n🎯 Reasons: {{ ($('score-lead').item.json.scoreReasons || []).join(', ') }}\n👨‍💼 Assigned to rep ID: {{ $('pick-rep-round-robin').item.json.id }}\n⏰ SLA: {{ $env.LEAD_SLA_MINUTES || 60 }}min",
+        "additionalFields": {
+          "parseMode": "HTML"
+        }
+      },
+      "id": "telegram-hot-alert",
+      "name": "Telegram — Hot Lead Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [3140, 200],
+      "credentials": {
+        "telegramApi": { "id": "telegram-bot-creds", "name": "Telegram Bot" }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      },
+      "id": "sla-check-trigger",
+      "name": "Schedule — SLA Monitor (every 15min)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 600]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT l.id, l.email, l.company_name, l.score, l.tier, l.sla_deadline,\n  r.name as rep_name, r.crm_user_id\nFROM leads l\nJOIN sales_reps r ON r.id = l.assigned_to_rep_id\nWHERE l.status = 'assigned'\n  AND l.sla_deadline < NOW()\n  AND l.sla_alerted_at IS NULL\nLIMIT 20;",
+        "options": {}
+      },
+      "id": "fetch-sla-breaches",
+      "name": "Fetch SLA Breaches",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 600],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-breaches",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-sla-breach",
+      "name": "Any SLA breaches?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 600]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=⚠️ SLA BREACH — lead uncontacted after {{ $env.LEAD_SLA_MINUTES || 60 }}min\n\n📧 {{ $json.email }}\n🏢 {{ $json.company_name }}\n📊 Score: {{ $json.score }} ({{ $json.tier }})\n👨‍💼 Rep: {{ $json.rep_name }}\n⏰ SLA deadline was: {{ $json.sla_deadline }}",
+        "additionalFields": { "parseMode": "HTML" }
+      },
+      "id": "telegram-sla-breach",
+      "name": "Telegram — SLA Breach Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [900, 600],
+      "credentials": {
+        "telegramApi": { "id": "telegram-bot-creds", "name": "Telegram Bot" }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE leads SET sla_alerted_at = NOW(), status = 'sla_breach' WHERE id = {{ $json.id }};",
+        "options": {}
+      },
+      "id": "mark-sla-breach",
+      "name": "Mark SLA Breach in DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1120, 600],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook — Lead Inbound": {
+      "main": [[{ "node": "Normalise Lead Payload", "type": "main", "index": 0 }]]
+    },
+    "Normalise Lead Payload": {
+      "main": [[{ "node": "Upsert Lead → Postgres", "type": "main", "index": 0 }]]
+    },
+    "Upsert Lead → Postgres": {
+      "main": [[{ "node": "RU or Global market?", "type": "main", "index": 0 }]]
+    },
+    "RU or Global market?": {
+      "main": [
+        [{ "node": "Enrich → Kontur.Fokus (RU)", "type": "main", "index": 0 }],
+        [{ "node": "Enrich → Clearbit (Global)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Enrich → Kontur.Fokus (RU)": {
+      "main": [[{ "node": "Merge Enrichment Data", "type": "main", "index": 0 }]]
+    },
+    "Enrich → Clearbit (Global)": {
+      "main": [[{ "node": "Merge Enrichment Data", "type": "main", "index": 0 }]]
+    },
+    "Merge Enrichment Data": {
+      "main": [[{ "node": "Score Lead (composite)", "type": "main", "index": 0 }]]
+    },
+    "Score Lead (composite)": {
+      "main": [[{ "node": "Save Score → Postgres", "type": "main", "index": 0 }]]
+    },
+    "Save Score → Postgres": {
+      "main": [[{ "node": "Pick Rep (round-robin by load)", "type": "main", "index": 0 }]]
+    },
+    "Pick Rep (round-robin by load)": {
+      "main": [[{ "node": "Route to CRM?", "type": "main", "index": 0 }]]
+    },
+    "Route to CRM?": {
+      "main": [
+        [{ "node": "Create HubSpot Contact (v3)", "type": "main", "index": 0 }],
+        [{ "node": "Create amoCRM Lead (v4)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Create HubSpot Contact (v3)": {
+      "main": [[{ "node": "Record Assignment + SLA", "type": "main", "index": 0 }]]
+    },
+    "Create amoCRM Lead (v4)": {
+      "main": [[{ "node": "Record Assignment + SLA", "type": "main", "index": 0 }]]
+    },
+    "Record Assignment + SLA": {
+      "main": [[{ "node": "Is Hot Lead?", "type": "main", "index": 0 }]]
+    },
+    "Is Hot Lead?": {
+      "main": [
+        [{ "node": "Telegram — Hot Lead Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Schedule — SLA Monitor (every 15min)": {
+      "main": [[{ "node": "Fetch SLA Breaches", "type": "main", "index": 0 }]]
+    },
+    "Fetch SLA Breaches": {
+      "main": [[{ "node": "Any SLA breaches?", "type": "main", "index": 0 }]]
+    },
+    "Any SLA breaches?": {
+      "main": [
+        [{ "node": "Telegram — SLA Breach Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Telegram — SLA Breach Alert": {
+      "main": [[{ "node": "Mark SLA Breach in DB", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow"
+  },
+  "staticData": null,
+  "tags": ["crm", "lead-routing", "enrichment", "scoring"],
+  "triggerCount": 2,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1.0.0"
+}

@@ -1,0 +1,42 @@
+{
+  "name": "analytics-tracking-impl2",
+  "version": "1.0.0",
+  "description": "Dual-Stack Яндекс.Метрика + GA4 — native TypeScript microservice (no n8n)",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "migrate": "node dist/scripts/migrate.js",
+    "worker:ga4": "tsx src/workers/ga4-ingest.worker.ts",
+    "worker:metrica": "tsx src/workers/metrica-logs.worker.ts",
+    "worker:rollup": "tsx src/workers/unified-rollup.worker.ts"
+  },
+  "dependencies": {
+    "@fastify/cors": "^9.0.1",
+    "@google-analytics/data": "^4.8.0",
+    "axios": "^1.7.9",
+    "bullmq": "^5.34.8",
+    "fastify": "^5.2.1",
+    "googleapis": "^144.0.0",
+    "ioredis": "^5.4.1",
+    "pg": "^8.13.1",
+    "pino": "^9.6.0",
+    "pino-pretty": "^13.0.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.10",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

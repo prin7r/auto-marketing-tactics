@@ -1,0 +1,261 @@
+{
+  "name": "CRM — 2. Weekly Cross-CRM Deduplication",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [1],
+              "triggerAtHour": 3,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-weekly-dedup",
+      "name": "Schedule — Monday 03:00 MSK",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Pull all leads from last 90 days, normalise keys\nSELECT\n  id,\n  external_id,\n  source,\n  LOWER(TRIM(email)) AS email_norm,\n  REGEXP_REPLACE(phone, '[^0-9]', '', 'g') AS phone_norm,\n  REGEXP_REPLACE(COALESCE(inn, ''), '[^0-9]', '', 'g') AS inn_norm,\n  company_name,\n  score,\n  tier,\n  status,\n  created_at,\n  updated_at\nFROM leads\nWHERE created_at > NOW() - INTERVAL '90 days'\n  AND status NOT IN ('merged', 'deleted')\nORDER BY created_at ASC;",
+        "options": {}
+      },
+      "id": "fetch-all-leads",
+      "name": "Fetch Leads (90d window)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [460, 300],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Cross-CRM deduplication engine\n// Match strategy: email_norm > phone_norm (E.164 last 10 digits) > inn_norm\n// Returns array of duplicate groups { canonical, duplicates[] }\n\nconst items = $input.all().map(i => i.json);\n\n// Build lookup maps\nconst byEmail = new Map();\nconst byPhone = new Map();\nconst byInn   = new Map();\nconst seen    = new Set();\n\nconst groups = []; // { canonicalId, duplicateIds, matchKey, matchType }\n\nfor (const lead of items) {\n  if (seen.has(lead.id)) continue;\n\n  const candidates = new Set();\n\n  // Email match\n  if (lead.email_norm) {\n    if (byEmail.has(lead.email_norm)) {\n      byEmail.get(lead.email_norm).forEach(id => candidates.add(id));\n    }\n    const list = byEmail.get(lead.email_norm) || [];\n    list.push(lead.id);\n    byEmail.set(lead.email_norm, list);\n  }\n\n  // Phone match (last 10 digits)\n  if (lead.phone_norm && lead.phone_norm.length >= 10) {\n    const phoneKey = lead.phone_norm.slice(-10);\n    if (byPhone.has(phoneKey)) {\n      byPhone.get(phoneKey).forEach(id => candidates.add(id));\n    }\n    const list = byPhone.get(phoneKey) || [];\n    list.push(lead.id);\n    byPhone.set(phoneKey, list);\n  }\n\n  // INN match (RU)\n  if (lead.inn_norm && lead.inn_norm.length >= 10) {\n    if (byInn.has(lead.inn_norm)) {\n      byInn.get(lead.inn_norm).forEach(id => candidates.add(id));\n    }\n    const list = byInn.get(lead.inn_norm) || [];\n    list.push(lead.id);\n    byInn.set(lead.inn_norm, list);\n  }\n\n  candidates.delete(lead.id);\n  const unseenCandidates = [...candidates].filter(id => !seen.has(id));\n\n  if (unseenCandidates.length > 0) {\n    // Canonical = highest score, then oldest created_at\n    const allIds = [lead.id, ...unseenCandidates];\n    const allLeads = allIds.map(id => items.find(l => l.id === id)).filter(Boolean);\n    allLeads.sort((a, b) => (b.score || 0) - (a.score || 0) || new Date(a.created_at) - new Date(b.created_at));\n\n    const canonical = allLeads[0];\n    const duplicates = allLeads.slice(1);\n\n    groups.push({\n      canonicalId: canonical.id,\n      canonicalSource: canonical.source,\n      canonicalEmail: canonical.email_norm,\n      canonicalScore: canonical.score,\n      duplicateIds: duplicates.map(d => d.id),\n      duplicateSources: duplicates.map(d => d.source),\n      matchedOnEmail: !!canonical.email_norm,\n      matchedOnPhone: !canonical.email_norm && !!canonical.phone_norm,\n      matchedOnInn: !canonical.email_norm && !canonical.phone_norm && !!canonical.inn_norm\n    });\n\n    allIds.forEach(id => seen.add(id));\n  } else {\n    seen.add(lead.id);\n  }\n}\n\nconsole.log(`[DEDUP] Found ${groups.length} duplicate groups from ${items.length} leads`);\n\nif (groups.length === 0) {\n  return [{ json: { status: 'no_duplicates', processedLeads: items.length } }];\n}\n\nreturn groups.map(g => ({ json: g }));"
+      },
+      "id": "find-duplicates",
+      "name": "Detect Duplicate Groups",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "has-dupes",
+              "leftValue": "={{ $json.canonicalId }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-has-dupes",
+      "name": "Any duplicates found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Record merge decision + mark duplicates\nINSERT INTO dedup_log (canonical_id, duplicate_ids, match_on_email, match_on_phone, match_on_inn, run_at)\nVALUES (\n  {{ $json.canonicalId }},\n  ARRAY[{{ ($json.duplicateIds || []).join(',') }}],\n  {{ $json.matchedOnEmail || false }},\n  {{ $json.matchedOnPhone || false }},\n  {{ $json.matchedOnInn || false }},\n  NOW()\n);\n\n-- Mark duplicates as merged\nUPDATE leads\nSET status = 'merged', merged_into_id = {{ $json.canonicalId }}, updated_at = NOW()\nWHERE id = ANY(ARRAY[{{ ($json.duplicateIds || []).join(',') || 'NULL' }}]);\n\n-- Promote canonical score if duplicates had better data\nUPDATE leads\nSET score = GREATEST(score, {{ $json.canonicalScore || 0 }}), updated_at = NOW()\nWHERE id = {{ $json.canonicalId }};",
+        "options": {}
+      },
+      "id": "merge-in-db",
+      "name": "Merge → Postgres + Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1120, 200],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "canonical-hubspot",
+              "leftValue": "={{ $json.canonicalSource }}",
+              "rightValue": "hubspot",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "branch-canonical-crm",
+      "name": "Canonical in HubSpot?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1340, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// For each duplicate that lives in HubSpot, archive/merge via API\n// HubSpot v3 merge contacts: POST /crm/v3/objects/contacts/merge\n// TODO: verify — requires contacts.write scope\nconst group = $('check-has-dupes').item.json;\nconst token = $env.HUBSPOT_ACCESS_TOKEN;\n\nconst mergeRequests = [];\nfor (const dupId of (group.duplicateIds || [])) {\n  // Only merge if duplicate is also in HubSpot\n  // In production: look up external_id mapping table\n  mergeRequests.push({\n    primaryObjectId: String(group.canonicalId),\n    objectIdToMerge: String(dupId)\n  });\n}\n\nreturn mergeRequests.map(r => ({ json: r }));"
+      },
+      "id": "prepare-hubspot-merge",
+      "name": "Prepare HubSpot Merge Calls",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 100]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/merge",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.HUBSPOT_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "primaryObjectId", "value": "={{ $json.primaryObjectId }}" },
+            { "name": "objectIdToMerge", "value": "={{ $json.objectIdToMerge }}" }
+          ]
+        },
+        "options": { "timeout": 10000, "continueOnFail": true }
+      },
+      "id": "hubspot-merge-api",
+      "name": "HubSpot Merge Contacts API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// amoCRM v4: add note to canonical lead referencing the duplicate\n// amoCRM does not have a native merge API — we add a system note\n// TODO: verify amoCRM v4 notes endpoint shape\nconst group = $('check-has-dupes').item.json;\nconst duplicateInfo = `Дубликат объединён. Исходные ID: ${(group.duplicateIds || []).join(', ')}. Источники: ${(group.duplicateSources || []).join(', ')}.`;\n\nreturn [{ json: {\n  leadId: group.canonicalId,\n  noteText: duplicateInfo\n}}];"
+      },
+      "id": "prepare-amo-note",
+      "name": "Prepare amoCRM Dedup Note",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.AMOCRM_SUBDOMAIN }}.amocrm.ru/api/v4/leads/notes",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.AMOCRM_ACCESS_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "",
+              "value": "={{ JSON.stringify([{ entity_id: $json.leadId, note_type: 'common', params: { text: $json.noteText } }]) }}"
+            }
+          ]
+        },
+        "options": { "timeout": 10000, "continueOnFail": true }
+      },
+      "id": "amocrm-dedup-note",
+      "name": "amoCRM — Add Dedup Note",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COUNT(*) FILTER (WHERE status = 'merged') AS merged_this_run,\n  COUNT(*) FILTER (WHERE run_at > NOW() - INTERVAL '1 hour') AS groups_processed,\n  NOW() AS completed_at\nFROM dedup_log;",
+        "options": {}
+      },
+      "id": "dedup-summary",
+      "name": "Dedup Run Summary",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2000, 200],
+      "credentials": {
+        "postgres": { "id": "crm-postgres-creds", "name": "CRM PostgreSQL" }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=✅ Weekly CRM Dedup complete\n\n🔄 Groups processed: {{ $json.groups_processed }}\n🗑 Leads merged: {{ $json.merged_this_run }}\n⏰ {{ $json.completed_at }}",
+        "additionalFields": { "parseMode": "HTML" }
+      },
+      "id": "telegram-dedup-report",
+      "name": "Telegram — Dedup Report",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2220, 200],
+      "credentials": {
+        "telegramApi": { "id": "telegram-bot-creds", "name": "Telegram Bot" }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule — Monday 03:00 MSK": {
+      "main": [[{ "node": "Fetch Leads (90d window)", "type": "main", "index": 0 }]]
+    },
+    "Fetch Leads (90d window)": {
+      "main": [[{ "node": "Detect Duplicate Groups", "type": "main", "index": 0 }]]
+    },
+    "Detect Duplicate Groups": {
+      "main": [[{ "node": "Any duplicates found?", "type": "main", "index": 0 }]]
+    },
+    "Any duplicates found?": {
+      "main": [
+        [{ "node": "Merge → Postgres + Log", "type": "main", "index": 0 }],
+        [{ "node": "Dedup Run Summary", "type": "main", "index": 0 }]
+      ]
+    },
+    "Merge → Postgres + Log": {
+      "main": [[{ "node": "Canonical in HubSpot?", "type": "main", "index": 0 }]]
+    },
+    "Canonical in HubSpot?": {
+      "main": [
+        [{ "node": "Prepare HubSpot Merge Calls", "type": "main", "index": 0 }],
+        [{ "node": "Prepare amoCRM Dedup Note", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare HubSpot Merge Calls": {
+      "main": [[{ "node": "HubSpot Merge Contacts API", "type": "main", "index": 0 }]]
+    },
+    "HubSpot Merge Contacts API": {
+      "main": [[{ "node": "Dedup Run Summary", "type": "main", "index": 0 }]]
+    },
+    "Prepare amoCRM Dedup Note": {
+      "main": [[{ "node": "amoCRM — Add Dedup Note", "type": "main", "index": 0 }]]
+    },
+    "amoCRM — Add Dedup Note": {
+      "main": [[{ "node": "Dedup Run Summary", "type": "main", "index": 0 }]]
+    },
+    "Dedup Run Summary": {
+      "main": [[{ "node": "Telegram — Dedup Report", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow"
+  },
+  "staticData": null,
+  "tags": ["crm", "dedup", "data-quality"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1.0.0"
+}

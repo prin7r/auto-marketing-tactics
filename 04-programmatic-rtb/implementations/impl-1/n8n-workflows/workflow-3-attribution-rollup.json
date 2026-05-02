@@ -1,0 +1,334 @@
+{
+  "name": "RTB — 3. Attribution Rollup: DV360 + Rockerbox → ClickHouse → Looker Studio",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "daily-schedule",
+      "name": "Daily Schedule (06:00 UTC)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compute date range: yesterday (UTC)\nconst yesterday = new Date(Date.now() - 86400000);\nconst dateStr = yesterday.toISOString().slice(0, 10);\nconsole.log(`[ATTRIBUTION_ROLLUP] Processing date: ${dateStr}`);\nreturn [{ json: { reportDate: dateStr, reportDateTs: yesterday.getTime() } }];"
+      },
+      "id": "compute-date",
+      "name": "Compute Report Date",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://reporting.api.dv360.google.com/v1/reports",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"metadata\": {\n    \"title\": \"Daily Attribution Rollup\",\n    \"dataRange\": {\n      \"range\": \"CUSTOM_DATES\",\n      \"customStartDate\": { \"year\": {{ parseInt($json.reportDate.split('-')[0]) }}, \"month\": {{ parseInt($json.reportDate.split('-')[1]) }}, \"day\": {{ parseInt($json.reportDate.split('-')[2]) }} },\n      \"customEndDate\": { \"year\": {{ parseInt($json.reportDate.split('-')[0]) }}, \"month\": {{ parseInt($json.reportDate.split('-')[1]) }}, \"day\": {{ parseInt($json.reportDate.split('-')[2]) }} }\n    },\n    \"format\": \"CSV\"\n  },\n  \"params\": {\n    \"type\": \"TYPE_GENERAL\",\n    \"groupBys\": [\"FILTER_DATE\", \"FILTER_ADVERTISER\", \"FILTER_LINE_ITEM\", \"FILTER_CREATIVE_TYPE\"],\n    \"metrics\": [\n      \"METRIC_IMPRESSIONS\",\n      \"METRIC_CLICKS\",\n      \"METRIC_CPM_FEE1_ADVERTISER\",\n      \"METRIC_TOTAL_MEDIA_COST_ADVERTISER\",\n      \"METRIC_CONVERSIONS\",\n      \"METRIC_REVENUE_ADVERTISER\",\n      \"METRIC_ACTIVE_VIEW_VIEWABLE_IMPRESSIONS\",\n      \"METRIC_RICH_MEDIA_VIDEO_VIEWS\"\n    ]\n  },\n  \"schedule\": { \"frequency\": \"ONE_TIME\" }\n}",
+        "options": {}
+      },
+      "id": "dv360-report-create",
+      "name": "DV360: Create Daily Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 160],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "dv360-google-oauth2",
+          "name": "DV360 Google OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.ROCKERBOX_BASE_URL }}/channels/daily?start_date={{ $('Compute Report Date').item.json.reportDate }}&end_date={{ $('Compute Report Date').item.json.reportDate }}&account_id={{ $env.ROCKERBOX_ACCOUNT_ID }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.ROCKERBOX_API_KEY }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "rockerbox-pull",
+      "name": "Rockerbox: Pull Channel Attribution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 420]
+    },
+    {
+      "parameters": {
+        "amount": 60,
+        "unit": "seconds"
+      },
+      "id": "wait-dv360",
+      "name": "Wait 60s: DV360 Report Ready",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [900, 160],
+      "webhookId": "wait-dv360-attribution"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://reporting.api.dv360.google.com/v1/reports/{{ $('DV360: Create Daily Report').item.json.key.reportId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "options": {}
+      },
+      "id": "dv360-report-download",
+      "name": "DV360: Download Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 160],
+      "credentials": {
+        "oAuth2Api": {
+          "id": "dv360-google-oauth2",
+          "name": "DV360 Google OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse DV360 CSV → normalize to ClickHouse impressions schema\nconst reportDate = $('Compute Report Date').item.json.reportDate;\nconst csvRaw = $input.first().json.body || '';\nif (!csvRaw || typeof csvRaw !== 'string') {\n  console.log('[ATTRIBUTION_ROLLUP] DV360 report empty');\n  return [{ json: { rows: [], source: 'dv360', date: reportDate } }];\n}\n\nconst lines = csvRaw.split('\\n').filter(l => l.trim());\nconst headers = lines[0].split(',').map(h => h.trim().replace(/^\"|\"$/g, ''));\n\nconst rows = lines.slice(1).map(line => {\n  const cols = line.split(',').map(c => c.trim().replace(/^\"|\"$/g, ''));\n  const row = Object.fromEntries(headers.map((h, i) => [h, cols[i]]));\n  return {\n    date: row['Date'] || reportDate,\n    dsp: 'dv360',\n    campaign_id: $env.DV360_ADVERTISER_ID,\n    placement_id: row['Line Item ID'] || '',\n    creative_type: row['Creative Type'] || 'display',\n    impressions: parseInt(row['Impressions'] || 0),\n    clicks: parseInt(row['Clicks'] || 0),\n    spend_usd: parseFloat(row['Total Media Cost (Advertiser Currency)'] || 0),\n    cpm: parseFloat(row['eCPM'] || 0),\n    conversions: parseInt(row['Conversions'] || 0),\n    viewable_impressions: parseInt(row['Active View: Viewable Impressions'] || 0),\n    video_views: parseInt(row['Video Views'] || 0)\n  };\n}).filter(r => r.impressions > 0);\n\nconsole.log(`[ATTRIBUTION_ROLLUP] DV360: ${rows.length} placement rows for ${reportDate}`);\nreturn [{ json: { rows, source: 'dv360', date: reportDate } }];"
+      },
+      "id": "parse-dv360",
+      "name": "Parse DV360 Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Rockerbox attribution data → ClickHouse conversions schema\nconst reportDate = $('Compute Report Date').item.json.reportDate;\nconst data = $input.first().json;\n\nif (!data || !Array.isArray(data.channels)) {\n  console.log('[ATTRIBUTION_ROLLUP] Rockerbox: no channel data');\n  return [{ json: { rows: [], source: 'rockerbox', date: reportDate } }];\n}\n\nconst rows = data.channels.map(ch => ({\n  date: reportDate,\n  channel: ch.channel || 'unknown',\n  utm_source: ch.utm_source || ch.channel || 'unknown',\n  utm_medium: ch.utm_medium || 'programmatic',\n  utm_campaign: ch.utm_campaign || '',\n  // Attribution models\n  conversions_linear: parseFloat(ch.linear_conversions || ch.conversions || 0),\n  conversions_last_touch: parseFloat(ch.last_touch_conversions || 0),\n  conversions_first_touch: parseFloat(ch.first_touch_conversions || 0),\n  conversions_u_shape: parseFloat(ch.u_shape_conversions || 0),\n  revenue_linear: parseFloat(ch.linear_revenue || ch.revenue || 0),\n  spend_usd: parseFloat(ch.spend || 0),\n  roas_linear: ch.linear_revenue && ch.spend ? parseFloat(ch.linear_revenue) / parseFloat(ch.spend) : 0\n}));\n\nconsole.log(`[ATTRIBUTION_ROLLUP] Rockerbox: ${rows.length} channel rows for ${reportDate}`);\nreturn [{ json: { rows, source: 'rockerbox', date: reportDate } }];"
+      },
+      "id": "parse-rockerbox",
+      "name": "Parse Rockerbox Attribution",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build ClickHouse INSERT statements for impressions table\nconst { rows, date } = $input.first().json;\nif (!rows || rows.length === 0) {\n  return [{ json: { sql: '', rowCount: 0 } }];\n}\n\nconst valueList = rows.map(r =>\n  `('${r.date}','${r.dsp}','${r.campaign_id}','${r.placement_id}','${r.creative_type}',${r.impressions},${r.clicks},${r.spend_usd},${r.cpm},${r.conversions},${r.viewable_impressions},${r.video_views})`\n).join(',\\n');\n\nconst sql = `INSERT INTO rtb.impressions (date, dsp, campaign_id, placement_id, creative_type, impressions, clicks, spend_usd, cpm, conversions, viewable_impressions, video_views) VALUES ${valueList}`;\n\nconsole.log(`[ATTRIBUTION_ROLLUP] ClickHouse impressions INSERT: ${rows.length} rows`);\nreturn [{ json: { sql, rowCount: rows.length, date } }];"
+      },
+      "id": "build-impressions-insert",
+      "name": "Build ClickHouse: impressions INSERT",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build ClickHouse INSERT for conversions attribution table\nconst { rows, date } = $input.first().json;\nif (!rows || rows.length === 0) {\n  return [{ json: { sql: '', rowCount: 0 } }];\n}\n\nconst valueList = rows.map(r =>\n  `('${r.date}','${r.channel}','${r.utm_source}','${r.utm_medium}','${r.utm_campaign}',${r.conversions_linear},${r.conversions_last_touch},${r.conversions_first_touch},${r.conversions_u_shape},${r.revenue_linear},${r.spend_usd},${r.roas_linear})`\n).join(',\\n');\n\nconst sql = `INSERT INTO rtb.conversions (date, channel, utm_source, utm_medium, utm_campaign, conversions_linear, conversions_last_touch, conversions_first_touch, conversions_u_shape, revenue_linear, spend_usd, roas_linear) VALUES ${valueList}`;\n\nconsole.log(`[ATTRIBUTION_ROLLUP] ClickHouse conversions INSERT: ${rows.length} rows`);\nreturn [{ json: { sql, rowCount: rows.length, date } }];"
+      },
+      "id": "build-conversions-insert",
+      "name": "Build ClickHouse: conversions INSERT",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://{{ $env.CLICKHOUSE_HOST }}:{{ $env.CLICKHOUSE_PORT }}/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-ClickHouse-Database",
+              "value": "={{ $env.CLICKHOUSE_DB }}"
+            },
+            {
+              "name": "X-ClickHouse-User",
+              "value": "={{ $env.CLICKHOUSE_USER }}"
+            },
+            {
+              "name": "X-ClickHouse-Key",
+              "value": "={{ $env.CLICKHOUSE_PASSWORD }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "text/plain",
+        "body": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "clickhouse-impressions",
+      "name": "ClickHouse: Insert Impressions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1780, 160]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://{{ $env.CLICKHOUSE_HOST }}:{{ $env.CLICKHOUSE_PORT }}/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-ClickHouse-Database",
+              "value": "={{ $env.CLICKHOUSE_DB }}"
+            },
+            {
+              "name": "X-ClickHouse-User",
+              "value": "={{ $env.CLICKHOUSE_USER }}"
+            },
+            {
+              "name": "X-ClickHouse-Key",
+              "value": "={{ $env.CLICKHOUSE_PASSWORD }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "text/plain",
+        "body": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "clickhouse-conversions",
+      "name": "ClickHouse: Insert Conversions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO rtb.audit_log (event_type, entity_type, entity_id, details, created_at)\nVALUES ('attribution_rollup', 'daily_report', '{{ $('Compute Report Date').item.json.reportDate }}',\n  json_build_object(\n    'dv360_rows', {{ $('Build ClickHouse: impressions INSERT').item.json.rowCount }},\n    'rockerbox_rows', {{ $('Build ClickHouse: conversions INSERT').item.json.rowCount }}\n  ),\n  NOW())",
+        "options": {}
+      },
+      "id": "audit-rollup",
+      "name": "Audit Log: Rollup Complete",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2000, 300],
+      "credentials": {
+        "postgres": {
+          "id": "rtb-postgres-creds",
+          "name": "RTB PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "message": "=📊 *Daily Attribution Rollup Complete*\n\nDate: `{{ $('Compute Report Date').item.json.reportDate }}`\nDV360 impression rows: {{ $('Build ClickHouse: impressions INSERT').item.json.rowCount }}\nRockerbox attribution rows: {{ $('Build ClickHouse: conversions INSERT').item.json.rowCount }}\n\n🔗 <https://lookerstudio.google.com|Open Looker Studio Dashboard>",
+        "options": {}
+      },
+      "id": "slack-rollup-done",
+      "name": "Slack: Rollup Summary",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [2220, 300],
+      "credentials": {
+        "slackApi": {
+          "id": "rtb-slack",
+          "name": "RTB Slack"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Schedule (06:00 UTC)": {
+      "main": [
+        [{ "node": "Compute Report Date", "type": "main", "index": 0 }]
+      ]
+    },
+    "Compute Report Date": {
+      "main": [
+        [
+          { "node": "DV360: Create Daily Report", "type": "main", "index": 0 },
+          { "node": "Rockerbox: Pull Channel Attribution", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "DV360: Create Daily Report": {
+      "main": [
+        [{ "node": "Wait 60s: DV360 Report Ready", "type": "main", "index": 0 }]
+      ]
+    },
+    "Wait 60s: DV360 Report Ready": {
+      "main": [
+        [{ "node": "DV360: Download Report", "type": "main", "index": 0 }]
+      ]
+    },
+    "DV360: Download Report": {
+      "main": [
+        [{ "node": "Parse DV360 Report", "type": "main", "index": 0 }]
+      ]
+    },
+    "Rockerbox: Pull Channel Attribution": {
+      "main": [
+        [{ "node": "Parse Rockerbox Attribution", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse DV360 Report": {
+      "main": [
+        [{ "node": "Build ClickHouse: impressions INSERT", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Rockerbox Attribution": {
+      "main": [
+        [{ "node": "Build ClickHouse: conversions INSERT", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build ClickHouse: impressions INSERT": {
+      "main": [
+        [{ "node": "ClickHouse: Insert Impressions", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build ClickHouse: conversions INSERT": {
+      "main": [
+        [{ "node": "ClickHouse: Insert Conversions", "type": "main", "index": 0 }]
+      ]
+    },
+    "ClickHouse: Insert Impressions": {
+      "main": [
+        [{ "node": "Audit Log: Rollup Complete", "type": "main", "index": 0 }]
+      ]
+    },
+    "ClickHouse: Insert Conversions": {
+      "main": [
+        [{ "node": "Audit Log: Rollup Complete", "type": "main", "index": 0 }]
+      ]
+    },
+    "Audit Log: Rollup Complete": {
+      "main": [
+        [{ "node": "Slack: Rollup Summary", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": ["rtb", "attribution", "dv360", "rockerbox", "clickhouse"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "1"
+}

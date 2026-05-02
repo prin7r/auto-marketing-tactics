@@ -1,0 +1,135 @@
+{
+  "name": "ABM Workflow 1: Daily Intent Scoring",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 2 * * *"
+            }
+          ]
+        }
+      },
+      "id": "n1-schedule-trigger",
+      "name": "Daily 02:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pull Bombora Company Surge scores via Cognism Intent API\n// API ref: https://developer.cognism.com/ (Intent Surge endpoint)\n// TODO: verify exact endpoint path once Cognism Platinum contract is signed\n\nconst response = await $http.request({\n  method: 'GET',\n  url: `${process.env.COGNISM_API_BASE}/intent/surge`,\n  headers: {\n    'Authorization': `Bearer ${process.env.COGNISM_API_KEY}`,\n    'Content-Type': 'application/json'\n  },\n  qs: {\n    surge_threshold: parseInt(process.env.INTENT_SURGE_THRESHOLD || '60'),\n    limit: parseInt(process.env.DAILY_BATCH_LIMIT || '500'),\n    date: new Date().toISOString().split('T')[0]\n  }\n});\n\nconst surges = response.data?.companies || response.data?.results || [];\n\n$logger.info(`[ABM_INTENT_SCORING] Bombora surge pull complete. Accounts with surge: ${surges.length}`);\n\nreturn surges.map(company => ({\n  json: {\n    source: 'bombora_cognism',\n    domain: company.domain || company.website,\n    company_name: company.name || company.company_name,\n    bombora_surge_score: company.surge_score || company.score,\n    bombora_topics: company.topics || [],\n    raw: company\n  }\n}));"
+      },
+      "id": "n2-bombora-pull",
+      "name": "Pull Bombora Surge (Cognism Intent API)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pull 6sense account-level intent signals\n// API ref: https://epsilon.6sense.com/v3/company/details\n// Endpoint returns buying stage + intent topics per company domain\n// TODO: verify response schema — may differ between 6sense tiers\n\nconst items = $input.all();\nconst domains = items.map(i => i.json.domain).filter(Boolean);\n\n// 6sense bulk account endpoint (TODO: verify batch size limit)\nconst response = await $http.request({\n  method: 'POST',\n  url: `${process.env.SIXSENSE_API_BASE}/company/details`,\n  headers: {\n    'Authorization': `Bearer ${process.env.SIXSENSE_API_KEY}`,\n    'Content-Type': 'application/json'\n  },\n  body: {\n    company_domains: domains.slice(0, 100) // 6sense batch limit\n  }\n});\n\nconst sixsenseMap = {};\nconst accounts = response.data?.accounts || response.data?.companies || [];\nfor (const acct of accounts) {\n  const domain = acct.domain || acct.website;\n  if (domain) {\n    sixsenseMap[domain] = {\n      buying_stage: acct.buying_stage || acct.stage || 'Unknown',\n      sixsense_score: acct.score || 0,\n      predicted_revenue: acct.predicted_revenue,\n      topics: acct.intent_topics || []\n    };\n  }\n}\n\n$logger.info(`[ABM_INTENT_SCORING] 6sense data fetched for ${Object.keys(sixsenseMap).length} domains`);\n\n// Merge 6sense data into each item\nreturn items.map(item => ({\n  json: {\n    ...item.json,\n    sixsense: sixsenseMap[item.json.domain] || null\n  }\n}));"
+      },
+      "id": "n3-sixsense-pull",
+      "name": "Enrich with 6sense Buying Stage",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Apollo.io company enrichment — tech stack + firmographics\n// API ref: https://apolloio.github.io/apollo-api-docs/#organizations\n// POST /v1/organizations/enrich { domain: 'example.com' }\n\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const domain = item.json.domain;\n  if (!domain) {\n    results.push(item);\n    continue;\n  }\n  \n  try {\n    const response = await $http.request({\n      method: 'POST',\n      url: `${process.env.APOLLO_API_BASE}/organizations/enrich`,\n      headers: {\n        'Content-Type': 'application/json',\n        'Cache-Control': 'no-cache'\n      },\n      body: {\n        api_key: process.env.APOLLO_API_KEY,\n        domain\n      }\n    });\n\n    const org = response.data?.organization;\n    results.push({\n      json: {\n        ...item.json,\n        apollo: {\n          employee_count: org?.estimated_num_employees,\n          industry: org?.industry,\n          annual_revenue: org?.annual_revenue_printed,\n          technologies: org?.current_technologies?.map(t => t.name) || [],\n          linkedin_url: org?.linkedin_url,\n          founded_year: org?.founded_year,\n          keywords: org?.keywords || []\n        }\n      }\n    });\n\n    // Apollo rate limit: 50 req/min on Professional tier\n    await new Promise(resolve => setTimeout(resolve, 1200));\n  } catch (err) {\n    $logger.warn(`[ABM_INTENT_SCORING] Apollo enrich failed for ${domain}: ${err.message}`);\n    results.push(item);\n  }\n}\n\nreturn results;"
+      },
+      "id": "n4-apollo-enrich",
+      "name": "Enrich with Apollo Firmographics",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Cognism contact enrichment for decision-makers at intent accounts\n// API ref: https://developer.cognism.com/ (People search)\n// Returns GDPR-verified mobile + direct email\n\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const domain = item.json.domain;\n  if (!domain) {\n    results.push({ json: { ...item.json, cognism_contacts: [] } });\n    continue;\n  }\n\n  try {\n    const response = await $http.request({\n      method: 'POST',\n      url: `${process.env.COGNISM_API_BASE}/people/search`,\n      headers: {\n        'Authorization': `Bearer ${process.env.COGNISM_API_KEY}`,\n        'Content-Type': 'application/json'\n      },\n      body: {\n        company_domain: domain,\n        seniority_levels: ['VP', 'Director', 'C-Suite', 'Manager'],\n        departments: ['Marketing', 'Sales', 'Operations', 'Technology'],\n        limit: 5,\n        include_email: true,\n        include_mobile: true\n      }\n    });\n\n    const contacts = response.data?.people || response.data?.results || [];\n    results.push({\n      json: {\n        ...item.json,\n        cognism_contacts: contacts.map(c => ({\n          first_name: c.first_name,\n          last_name: c.last_name,\n          title: c.job_title,\n          email: c.business_email,\n          mobile: c.mobile_number,\n          linkedin: c.linkedin_url,\n          gdpr_verified: c.gdpr_lawful_basis || 'legitimate_interest'\n        }))\n      }\n    });\n\n    await new Promise(resolve => setTimeout(resolve, 200));\n  } catch (err) {\n    $logger.warn(`[ABM_INTENT_SCORING] Cognism contacts failed for ${domain}: ${err.message}`);\n    results.push({ json: { ...item.json, cognism_contacts: [] } });\n  }\n}\n\nreturn results;"
+      },
+      "id": "n5-cognism-contacts",
+      "name": "Pull Cognism Contacts (GDPR-verified)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Composite scoring: ICP fit (30%) + Bombora intent (25%) + 6sense stage (20%)\n//                   + website engagement (15%) + Apollo tech match (10%)\n// ICP embedding match is pre-computed and stored in Postgres icp_profiles table;\n// here we do a simplified keyword + firmographic rule score as fallback.\n// For full embedding match, see ai-scripts/account-scorer.ts\n\nconst COMPETITOR_TECHS = (process.env.COMPETITOR_TECHNOLOGIES || '').split(',');\nconst ICP_INDUSTRIES = (process.env.ICP_INDUSTRIES || 'fintech,insurtech,proptech,saas,software').split(',');\nconst ICP_SIZES = { min: parseInt(process.env.ICP_MIN_EMPLOYEES || '50'), max: parseInt(process.env.ICP_MAX_EMPLOYEES || '2000') };\n\nfunction scoreIcpFit(item) {\n  let score = 0;\n  const apollo = item.apollo || {};\n  const industry = (apollo.industry || '').toLowerCase();\n  const emp = apollo.employee_count || 0;\n  const techs = (apollo.technologies || []).map(t => t.toLowerCase());\n\n  // Industry match\n  if (ICP_INDUSTRIES.some(i => industry.includes(i))) score += 50;\n  else if (industry.includes('technology') || industry.includes('software')) score += 30;\n\n  // Size match\n  if (emp >= ICP_SIZES.min && emp <= ICP_SIZES.max) score += 30;\n  else if (emp > 0) score += 10;\n\n  // Competitor/complementary tech\n  const techMatchCount = techs.filter(t => COMPETITOR_TECHS.some(c => t.includes(c.toLowerCase()))).length;\n  score += Math.min(techMatchCount * 10, 20);\n\n  return Math.min(score, 100);\n}\n\nfunction scoreBomboraIntent(item) {\n  const raw = item.bombora_surge_score || 0;\n  return Math.min(raw, 100);\n}\n\nfunction score6senseStage(item) {\n  const stage = (item.sixsense?.buying_stage || 'Unknown').toLowerCase();\n  const stageMap = { decision: 100, purchase: 100, consideration: 60, aware: 30, awareness: 30, unknown: 10 };\n  return stageMap[stage] || stageMap.unknown;\n}\n\nfunction scoreWebEngagement(item) {\n  // Placeholder — real data comes from Leadfeeder webhook in Workflow 2\n  // Here we use 6sense engagement score if available\n  return Math.min((item.sixsense?.sixsense_score || 0) * 1.2, 100);\n}\n\nfunction scoreTechMatch(item) {\n  const techs = (item.apollo?.technologies || []).map(t => t.toLowerCase());\n  const matches = techs.filter(t => COMPETITOR_TECHS.some(c => t.includes(c.toLowerCase())));\n  return Math.min(matches.length * 20, 100);\n}\n\nconst HOT = parseInt(process.env.HOT_SCORE_THRESHOLD || '70');\nconst WARM = parseInt(process.env.WARM_SCORE_THRESHOLD || '40');\n\nreturn $input.all().map(item => {\n  const d = item.json;\n  const icpScore = scoreIcpFit(d);\n  const bomboraScore = scoreBomboraIntent(d);\n  const sixsenseScore = score6senseStage(d);\n  const engagementScore = scoreWebEngagement(d);\n  const techScore = scoreTechMatch(d);\n\n  const composite = (\n    icpScore * 0.30 +\n    bomboraScore * 0.25 +\n    sixsenseScore * 0.20 +\n    engagementScore * 0.15 +\n    techScore * 0.10\n  );\n\n  const tier = composite >= HOT ? 'HOT' : composite >= WARM ? 'WARM' : 'COLD';\n\n  $logger.info(`[ABM_INTENT_SCORING] ${d.company_name} (${d.domain}): composite=${composite.toFixed(1)} tier=${tier}`);\n\n  return {\n    json: {\n      ...d,\n      scoring: {\n        composite: Math.round(composite),\n        tier,\n        breakdown: { icpScore, bomboraScore, sixsenseScore, engagementScore, techScore }\n      }\n    }\n  };\n});"
+      },
+      "id": "n6-composite-score",
+      "name": "Compute Composite Score + Tier",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Upsert account + intent_signals into Postgres\n// Then update HubSpot company record + target-account list\n\nconst { Client } = require('pg');\nconst client = new Client({ connectionString: process.env.DATABASE_URL });\nawait client.connect();\n\nconst items = $input.all();\nlet upserted = 0;\n\nfor (const item of items) {\n  const d = item.json;\n  try {\n    // Upsert account\n    await client.query(`\n      INSERT INTO accounts (domain, company_name, employee_count, industry, tier, composite_score, technologies, last_seen_at)\n      VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())\n      ON CONFLICT (domain)\n      DO UPDATE SET\n        company_name = EXCLUDED.company_name,\n        employee_count = EXCLUDED.employee_count,\n        industry = EXCLUDED.industry,\n        tier = EXCLUDED.tier,\n        composite_score = EXCLUDED.composite_score,\n        technologies = EXCLUDED.technologies,\n        last_seen_at = NOW()\n    `, [\n      d.domain,\n      d.company_name,\n      d.apollo?.employee_count,\n      d.apollo?.industry,\n      d.scoring?.tier,\n      d.scoring?.composite,\n      JSON.stringify(d.apollo?.technologies || []),\n    ]);\n\n    // Insert intent signal record\n    await client.query(`\n      INSERT INTO intent_signals (domain, signal_source, surge_score, buying_stage, topics, recorded_at)\n      VALUES ($1, $2, $3, $4, $5, NOW())\n    `, [\n      d.domain,\n      d.source,\n      d.bombora_surge_score,\n      d.sixsense?.buying_stage,\n      JSON.stringify(d.bombora_topics || [])\n    ]);\n\n    upserted++;\n  } catch (err) {\n    $logger.error(`[ABM_INTENT_SCORING] DB upsert failed for ${d.domain}: ${err.message}`);\n  }\n}\n\nawait client.end();\n$logger.info(`[ABM_INTENT_SCORING] DB upsert complete: ${upserted}/${items.length} accounts`);\n\nreturn $input.all();"
+      },
+      "id": "n7-db-upsert",
+      "name": "Upsert to Postgres",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Update HubSpot company record with tier + scores\n// HubSpot Companies API v3: https://developers.hubspot.com/docs/api/crm/companies\n// Search by domain, then PATCH properties\n\nconst items = $input.all();\nconst hotItems = items.filter(i => i.json.scoring?.tier === 'HOT');\nconst warmItems = items.filter(i => i.json.scoring?.tier === 'WARM');\n\nfor (const item of [...hotItems, ...warmItems]) {\n  const d = item.json;\n  try {\n    // Step 1: Find HubSpot company by domain\n    const searchRes = await $http.request({\n      method: 'POST',\n      url: 'https://api.hubapi.com/crm/v3/objects/companies/search',\n      headers: {\n        'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n        'Content-Type': 'application/json'\n      },\n      body: {\n        filterGroups: [{\n          filters: [{ propertyName: 'domain', operator: 'EQ', value: d.domain }]\n        }],\n        properties: ['domain', 'name', 'hs_object_id'],\n        limit: 1\n      }\n    });\n\n    const companies = searchRes.data?.results || [];\n    const hsId = companies[0]?.id;\n\n    if (hsId) {\n      // Step 2: Update properties\n      await $http.request({\n        method: 'PATCH',\n        url: `https://api.hubapi.com/crm/v3/objects/companies/${hsId}`,\n        headers: {\n          'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n          'Content-Type': 'application/json'\n        },\n        body: {\n          properties: {\n            abm_tier: d.scoring.tier,\n            abm_composite_score: String(d.scoring.composite),\n            abm_bombora_surge: String(d.bombora_surge_score || 0),\n            abm_buying_stage: d.sixsense?.buying_stage || 'Unknown',\n            abm_last_scored: new Date().toISOString()\n          }\n        }\n      });\n    } else {\n      // Step 3: Create new company if not found\n      await $http.request({\n        method: 'POST',\n        url: 'https://api.hubapi.com/crm/v3/objects/companies',\n        headers: {\n          'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n          'Content-Type': 'application/json'\n        },\n        body: {\n          properties: {\n            name: d.company_name,\n            domain: d.domain,\n            numberofemployees: String(d.apollo?.employee_count || ''),\n            industry: d.apollo?.industry || '',\n            abm_tier: d.scoring.tier,\n            abm_composite_score: String(d.scoring.composite),\n            abm_buying_stage: d.sixsense?.buying_stage || 'Unknown'\n          }\n        }\n      });\n    }\n\n    await new Promise(r => setTimeout(r, 150)); // HubSpot rate limit guard\n  } catch (err) {\n    $logger.error(`[ABM_INTENT_SCORING] HubSpot update failed for ${d.domain}: ${err.message}`);\n  }\n}\n\n$logger.info(`[ABM_INTENT_SCORING] HubSpot updated: ${hotItems.length} HOT + ${warmItems.length} WARM accounts`);\n\nreturn $input.all();"
+      },
+      "id": "n8-hubspot-update",
+      "name": "Update HubSpot Companies + ABM Tier",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Add HOT accounts to HubSpot Target Account list\n// HubSpot Lists API v3: https://developers.hubspot.com/docs/api/crm/lists\n// List must be created manually in HubSpot first; ID in env HUBSPOT_TARGET_ACCOUNT_LIST_ID\n\nconst hotAccounts = $input.all().filter(i => i.json.scoring?.tier === 'HOT');\nif (hotAccounts.length === 0) {\n  $logger.info('[ABM_INTENT_SCORING] No HOT accounts to add to list');\n  return $input.all();\n}\n\nconst listId = process.env.HUBSPOT_TARGET_ACCOUNT_LIST_ID;\n\ntry {\n  // Get company object IDs for HOT accounts from previous HubSpot search step\n  // Re-search to get IDs (simplified approach)\n  const domains = hotAccounts.map(i => i.json.domain).filter(Boolean);\n  \n  const searchRes = await $http.request({\n    method: 'POST',\n    url: 'https://api.hubapi.com/crm/v3/objects/companies/search',\n    headers: {\n      'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n      'Content-Type': 'application/json'\n    },\n    body: {\n      filterGroups: [{\n        filters: [{ propertyName: 'abm_tier', operator: 'EQ', value: 'HOT' }]\n      }],\n      properties: ['domain', 'abm_tier'],\n      limit: 100\n    }\n  });\n\n  const companyIds = (searchRes.data?.results || []).map(c => c.id);\n\n  if (companyIds.length > 0) {\n    await $http.request({\n      method: 'PUT',\n      url: `https://api.hubapi.com/crm/v3/lists/${listId}/memberships/add`,\n      headers: {\n        'Authorization': `Bearer ${process.env.HUBSPOT_ACCESS_TOKEN}`,\n        'Content-Type': 'application/json'\n      },\n      body: { recordIdsToAdd: companyIds }\n    });\n    $logger.info(`[ABM_INTENT_SCORING] Added ${companyIds.length} companies to HubSpot target-account list ${listId}`);\n  }\n} catch (err) {\n  $logger.error(`[ABM_INTENT_SCORING] HubSpot list update failed: ${err.message}`);\n}\n\nreturn $input.all();"
+      },
+      "id": "n9-hubspot-list",
+      "name": "Add HOT Accounts to HubSpot Target List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2000, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Send daily HOT-tier digest to Slack #sales-digest\nconst hotAccounts = $input.all().filter(i => i.json.scoring?.tier === 'HOT');\nconst warmAccounts = $input.all().filter(i => i.json.scoring?.tier === 'WARM');\n\nconst accountLines = hotAccounts.slice(0, 10).map(item => {\n  const d = item.json;\n  const stage = d.sixsense?.buying_stage || 'Unknown';\n  const topics = (d.bombora_topics || []).slice(0, 2).join(', ');\n  return `  • *${d.company_name}* (${d.domain}) — Score: *${d.scoring.composite}* | Stage: ${stage} | Topics: ${topics || 'n/a'}`;\n}).join('\\n');\n\nconst message = {\n  channel: process.env.SLACK_SALES_CHANNEL_ID,\n  text: `*ABM Daily Intent Digest — ${new Date().toISOString().split('T')[0]}*`,\n  blocks: [\n    {\n      type: 'header',\n      text: { type: 'plain_text', text: `ABM Daily Intent Report — ${new Date().toISOString().split('T')[0]}` }\n    },\n    {\n      type: 'section',\n      text: {\n        type: 'mrkdwn',\n        text: `*HOT accounts (${hotAccounts.length}):* Immediate SDR action required\\n${accountLines || '  No HOT accounts today'}\\n\\n*WARM accounts: ${warmAccounts.length}* — enrolled in Outreach sequences`\n      }\n    },\n    {\n      type: 'context',\n      elements: [{ type: 'mrkdwn', text: `Powered by Bombora + 6sense + Apollo | n8n ABM Pipeline` }]\n    }\n  ]\n};\n\nawait $http.request({\n  method: 'POST',\n  url: 'https://slack.com/api/chat.postMessage',\n  headers: {\n    'Authorization': `Bearer ${process.env.SLACK_BOT_TOKEN}`,\n    'Content-Type': 'application/json'\n  },\n  body: message\n});\n\n$logger.info(`[ABM_INTENT_SCORING] Daily digest sent to Slack: ${hotAccounts.length} HOT, ${warmAccounts.length} WARM`);\nreturn $input.all();"
+      },
+      "id": "n10-slack-digest",
+      "name": "Send Daily Digest to Slack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2220, 300]
+    }
+  ],
+  "connections": {
+    "Daily 02:00 UTC": { "main": [[{ "node": "Pull Bombora Surge (Cognism Intent API)", "type": "main", "index": 0 }]] },
+    "Pull Bombora Surge (Cognism Intent API)": { "main": [[{ "node": "Enrich with 6sense Buying Stage", "type": "main", "index": 0 }]] },
+    "Enrich with 6sense Buying Stage": { "main": [[{ "node": "Enrich with Apollo Firmographics", "type": "main", "index": 0 }]] },
+    "Enrich with Apollo Firmographics": { "main": [[{ "node": "Pull Cognism Contacts (GDPR-verified)", "type": "main", "index": 0 }]] },
+    "Pull Cognism Contacts (GDPR-verified)": { "main": [[{ "node": "Compute Composite Score + Tier", "type": "main", "index": 0 }]] },
+    "Compute Composite Score + Tier": { "main": [[{ "node": "Upsert to Postgres", "type": "main", "index": 0 }]] },
+    "Upsert to Postgres": { "main": [[{ "node": "Update HubSpot Companies + ABM Tier", "type": "main", "index": 0 }]] },
+    "Update HubSpot Companies + ABM Tier": { "main": [[{ "node": "Add HOT Accounts to HubSpot Target List", "type": "main", "index": 0 }]] },
+    "Add HOT Accounts to HubSpot Target List": { "main": [[{ "node": "Send Daily Digest to Slack", "type": "main", "index": 0 }]] }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "tags": ["abm", "intent", "scoring"],
+  "meta": {
+    "description": "Daily: Pull Bombora + 6sense intent signals → merge Apollo firmographics → compute composite score → update HubSpot target-account list → Slack digest",
+    "version": "1.0.0"
+  }
+}

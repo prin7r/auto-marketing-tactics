@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.4"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#ea580c"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- DSP (demand-side platform) inbound -->
+  <rect x="30" y="100" width="160" height="70" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="110" y="120" fill="#ea580c" font-size="11" font-weight="700" text-anchor="middle">DSP</text>
+  <text x="110" y="136" fill="#475569" font-size="10" text-anchor="middle">OpenRTB 2.5</text>
+  <text x="110" y="150" fill="#475569" font-size="10" text-anchor="middle">bidrequest</text>
+  <text x="110" y="168" fill="#64748b" font-size="9" text-anchor="middle">sub-100ms SLA</text>
+
+  <!-- Arrow DSP → chi router -->
+  <line x1="190" y1="135" x2="230" y2="135" stroke="#ea580c" stroke-width="1.2" marker-end="url(#arr-orange)"/>
+
+  <!-- Go chi router -->
+  <rect x="230" y="100" width="240" height="200" rx="8" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <text x="350" y="120" fill="#059669" font-size="11" font-weight="700" text-anchor="middle">Go + chi router</text>
+  <text x="350" y="134" fill="#64748b" font-size="9" text-anchor="middle">cat04 — only Go category</text>
+  <line x1="238" y1="142" x2="462" y2="142" stroke="#059669" stroke-width="0.5" opacity="0.4"/>
+
+  <text x="244" y="160" fill="#334155" font-size="10">bidrequest validate</text>
+  <line x1="244" y1="166" x2="440" y2="166" stroke="#e2e8f0" stroke-width="0.5"/>
+
+  <text x="244" y="184" fill="#334155" font-size="10">price calculation</text>
+  <line x1="244" y1="190" x2="440" y2="190" stroke="#e2e8f0" stroke-width="0.5"/>
+
+  <text x="244" y="208" fill="#334155" font-size="10">floor enforcement</text>
+  <line x1="244" y1="214" x2="440" y2="214" stroke="#e2e8f0" stroke-width="0.5"/>
+
+  <text x="244" y="232" fill="#059669" font-size="10" font-weight="700">bidresponse</text>
+  <text x="244" y="246" fill="#64748b" font-size="9">nseat · bidid · price · adm</text>
+  <line x1="244" y1="252" x2="440" y2="252" stroke="#059669" stroke-width="0.5" opacity="0.4"/>
+
+  <text x="244" y="268" fill="#64748b" font-size="9">sub-100ms total path</text>
+
+  <!-- Arrow DSP → pgxpool (data line) -->
+  <line x1="350" y1="300" x2="350" y2="330" stroke="#475569" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+  <text x="358" y="316" fill="#64748b" font-size="9">read: pacing health</text>
+
+  <!-- pgxpool -->
+  <rect x="30" y="330" width="320" height="100" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="190" y="350" fill="#7c3aed" font-size="11" font-weight="700" text-anchor="middle">pgxpool PostgreSQL</text>
+  <line x1="38" y1="358" x2="342" y2="358" stroke="#7c3aed" stroke-width="0.5" opacity="0.4"/>
+  <text x="44" y="374" fill="#334155" font-size="10">MaxConns=20 · MinConns=2</text>
+  <text x="44" y="388" fill="#334155" font-size="10">MaxConnLifetime=30m</text>
+  <text x="44" y="406" fill="#7c3aed" font-size="10" font-weight="700">v_pacing_health</text>
+  <text x="44" y="420" fill="#64748b" font-size="9">refreshed every 5 min</text>
+
+  <!-- asynq workers -->
+  <rect x="530" y="100" width="180" height="200" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="620" y="120" fill="#475569" font-size="11" font-weight="700" text-anchor="middle">asynq Workers</text>
+  <text x="620" y="134" fill="#64748b" font-size="9" text-anchor="middle">non-bid path · Go</text>
+  <line x1="538" y1="142" x2="702" y2="142" stroke="#94a3b8" stroke-width="0.5" opacity="0.4"/>
+
+  <rect x="546" y="152" width="156" height="36" rx="4" fill="#ede9fe" stroke="#7c3aed" stroke-width="1"/>
+  <text x="556" y="168" fill="#7c3aed" font-size="10" font-weight="700">report-gen</text>
+  <text x="556" y="180" fill="#64748b" font-size="9">asynq scheduled</text>
+
+  <rect x="546" y="196" width="156" height="36" rx="4" fill="#ede9fe" stroke="#7c3aed" stroke-width="1"/>
+  <text x="556" y="212" fill="#7c3aed" font-size="10" font-weight="700">pacing-recalc</text>
+  <text x="556" y="224" fill="#64748b" font-size="9">5-min refresh</text>
+
+  <rect x="546" y="240" width="156" height="36" rx="4" fill="#f8fafc" stroke="#94a3b8" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="556" y="256" fill="#64748b" font-size="10">audit-log</text>
+  <text x="556" y="268" fill="#94a3b8" font-size="9">optional</text>
+
+  <!-- Arrow: chi → asynq -->
+  <line x1="470" y1="200" x2="530" y2="200" stroke="#475569" stroke-width="1.2" marker-end="url(#arr)"/>
+  <text x="476" y="192" fill="#64748b" font-size="9">enqueue</text>
+
+  <!-- Prometheus -->
+  <rect x="740" y="100" width="160" height="70" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="820" y="120" fill="#ea580c" font-size="11" font-weight="700" text-anchor="middle">Prometheus</text>
+  <text x="820" y="136" fill="#475569" font-size="10" text-anchor="middle">:9090</text>
+  <text x="820" y="150" fill="#64748b" font-size="9" text-anchor="middle">bid latency · queue depth</text>
+
+  <!-- Arrow chi → prometheus -->
+  <line x1="470" y1="135" x2="740" y2="135" stroke="#ea580c" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arr-orange)"/>
+  <text x="476" y="127" fill="#64748b" font-size="9">metrics scrape</text>
+
+  <!-- PostgreSQL (right) -->
+  <rect x="920" y="100" width="150" height="100" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="995" y="120" fill="#7c3aed" font-size="11" font-weight="700" text-anchor="middle">PostgreSQL</text>
+  <text x="995" y="136" fill="#64748b" font-size="9" text-anchor="middle">pg_partman</text>
+  <text x="995" y="150" fill="#7c3aed" font-size="10" font-weight="700">bids_rtb</text>
+  <text x="995" y="164" fill="#64748b" font-size="9">impressions</text>
+  <text x="995" y="178" fill="#64748b" font-size="9">win_notices</text>
+  <text x="995" y="192" fill="#64748b" font-size="9">pacing_log</text>
+
+  <!-- Arrow chi → pg (bid writes) -->
+  <line x1="470" y1="220" x2="920" y2="180" stroke="#7c3aed" stroke-width="1" marker-end="url(#arr-violet)" stroke-dasharray="4 3"/>
+  <text x="696" y="200" fill="#64748b" font-size="9">bid write</text>
+
+  <!-- takeaway -->
+  <rect x="30" y="455" width="1040" height="36" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="44" y="477" fill="#059669" font-size="10" font-weight="700">TAKEAWAY</text>
+  <text x="116" y="477" fill="#334155" font-size="10">Only Go category in the portfolio — sub-100ms bid path via chi + pgxpool; asynq handles async reports outside the hot path.</text>
+
+  <!-- legend -->
+  <g font-size="9.5" fill="#475569">
+    <circle cx="44" cy="510" r="4" fill="#ea580c"/><text x="56" y="514">DSP / OpenRTB</text>
+    <circle cx="168" cy="510" r="4" fill="#059669"/><text x="180" y="514">Go + chi</text>
+    <circle cx="264" cy="510" r="4" fill="#7c3aed"/><text x="276" y="514">pgxpool</text>
+    <circle cx="354" cy="510" r="4" fill="#94a3b8"/><text x="366" y="514">asynq</text>
+    <circle cx="420" cy="510" r="4" fill="#ea580c"/><text x="432" y="514">Prometheus</text>
+  </g>
+
+  <!-- footer bar -->
+  <text x="550" y="602" fill="#64748b" font-size="10" text-anchor="middle">Programmatic &amp; RTB — Go + chi + asynq · OpenRTB 2.5 sub-100ms bid stream · pgxpool MaxConns=20 · Prometheus :9090</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: s016 · next: s018 · standalone</text>
+</svg>

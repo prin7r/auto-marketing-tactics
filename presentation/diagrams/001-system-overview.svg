@@ -1,0 +1,204 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 620" font-family="'JetBrains Mono', monospace">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="0.5" opacity="0.5"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0891b2"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+  <rect width="1100" height="620" fill="#ffffff"/>
+  <rect width="1100" height="620" fill="url(#grid)"/>
+
+  <!-- Top bar -->
+  <!-- Wave 1 — left col -->
+  <rect x="30" y="80" width="310" height="430" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="48" y="108" fill="#d97706" font-size="12" font-weight="700">WAVE 1 — n8n Orchestration</text>
+  <text x="48" y="124" fill="#64748b" font-size="10">16 categories · impl-1/</text>
+  <line x1="30" y1="132" x2="340" y2="132" stroke="#fde68a" stroke-width="1"/>
+
+  <text x="48" y="154" fill="#334155" font-size="10.5" font-weight="600">3 n8n workflow JSONs per category</text>
+  <text x="48" y="170" fill="#64748b" font-size="10">workflow-{1,2,3}.json</text>
+
+  <text x="48" y="192" fill="#334155" font-size="10.5" font-weight="600">AI scripts (TypeScript)</text>
+  <text x="48" y="208" fill="#64748b" font-size="10">ai-scripts/*.ts</text>
+
+  <text x="48" y="230" fill="#334155" font-size="10.5" font-weight="600">SQL migrations</text>
+  <text x="48" y="246" fill="#64748b" font-size="10">sql/001-schema.sql · 002-views.sql</text>
+
+  <text x="48" y="268" fill="#334155" font-size="10.5" font-weight="600">Setup + health + compliance scripts</text>
+  <text x="48" y="284" fill="#64748b" font-size="10">scripts/{setup,health-check,gdpr-152fz-export}.sh</text>
+
+  <line x1="30" y1="296" x2="340" y2="296" stroke="#fde68a" stroke-width="1"/>
+
+  <!-- Cats mini grid wave 1 -->
+  <text x="48" y="316" fill="#d97706" font-size="9" font-weight="700">CATS</text>
+  <rect x="48" y="322" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="72" y="334" fill="#d97706" font-size="9" text-anchor="middle">01</text>
+  <rect x="102" y="322" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="126" y="334" fill="#d97706" font-size="9" text-anchor="middle">02</text>
+  <rect x="156" y="322" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="180" y="334" fill="#d97706" font-size="9" text-anchor="middle">03</text>
+  <rect x="210" y="322" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="234" y="334" fill="#d97706" font-size="9" text-anchor="middle">04</text>
+  <rect x="264" y="322" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="288" y="334" fill="#d97706" font-size="9" text-anchor="middle">05</text>
+  <rect x="48" y="346" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="72" y="358" fill="#d97706" font-size="9" text-anchor="middle">06</text>
+  <rect x="102" y="346" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="126" y="358" fill="#d97706" font-size="9" text-anchor="middle">07</text>
+  <rect x="156" y="346" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="180" y="358" fill="#d97706" font-size="9" text-anchor="middle">08</text>
+  <rect x="210" y="346" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="234" y="358" fill="#d97706" font-size="9" text-anchor="middle">09</text>
+  <rect x="264" y="346" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="288" y="358" fill="#d97706" font-size="9" text-anchor="middle">10</text>
+  <rect x="48" y="370" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="72" y="382" fill="#d97706" font-size="9" text-anchor="middle">11</text>
+  <rect x="102" y="370" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="126" y="382" fill="#d97706" font-size="9" text-anchor="middle">12</text>
+  <rect x="156" y="370" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="180" y="382" fill="#d97706" font-size="9" text-anchor="middle">13</text>
+  <rect x="210" y="370" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="234" y="382" fill="#d97706" font-size="9" text-anchor="middle">14</text>
+  <rect x="264" y="370" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="288" y="382" fill="#d97706" font-size="9" text-anchor="middle">15</text>
+  <rect x="48" y="394" width="48" height="18" rx="3" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="72" y="406" fill="#d97706" font-size="9" text-anchor="middle">16</text>
+
+  <text x="48" y="430" fill="#d97706" font-size="10" font-weight="700">Status: done</text>
+  <rect x="100" y="420" width="48" height="12" rx="3" fill="#059669"/>
+  <text x="124" y="429" fill="#ffffff" font-size="8" text-anchor="middle">100%</text>
+
+  <!-- Wave 2 — middle col -->
+  <rect x="360" y="80" width="310" height="430" rx="10" fill="#f0fdf4" stroke="#059669" stroke-width="1.5"/>
+  <text x="378" y="108" fill="#059669" font-size="12" font-weight="700">WAVE 2 — Native Microservices</text>
+  <text x="378" y="124" fill="#64748b" font-size="10">15 cats TS+Fastify+BullMQ · impl-2/</text>
+  <line x1="360" y1="132" x2="670" y2="132" stroke="#bbf7d0" stroke-width="1"/>
+
+  <text x="378" y="154" fill="#334155" font-size="10.5" font-weight="600">TypeScript src/ (impl-2)</text>
+  <text x="378" y="170" fill="#64748b" font-size="10">workers/ · routes/ · clients/ · lib/</text>
+  <text x="378" y="186" fill="#334155" font-size="10.5" font-weight="600">3 BullMQ workers per category</text>
+  <text x="378" y="202" fill="#64748b" font-size="10">ga4-ingest · metrica-logs · unified-rollup</text>
+  <text x="378" y="218" fill="#334155" font-size="10.5" font-weight="600">migrations/ + tests/</text>
+  <text x="378" y="234" fill="#64748b" font-size="10">001_schema.sql · 002_views.sql</text>
+
+  <text x="378" y="256" fill="#059669" font-size="10.5" font-weight="600">Go variant (cat04 Programmatic/RTB)</text>
+  <text x="378" y="272" fill="#64748b" font-size="10">Go + chi + asynq (low-latency bid stream)</text>
+
+  <line x1="360" y1="284" x2="670" y2="284" stroke="#bbf7d0" stroke-width="1"/>
+
+  <!-- Cats mini grid wave 2 -->
+  <text x="378" y="304" fill="#059669" font-size="9" font-weight="700">CATS</text>
+  <rect x="378" y="310" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="402" y="322" fill="#059669" font-size="9" text-anchor="middle">01</text>
+  <rect x="432" y="310" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="456" y="322" fill="#059669" font-size="9" text-anchor="middle">02</text>
+  <rect x="486" y="310" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="510" y="322" fill="#059669" font-size="9" text-anchor="middle">03</text>
+  <rect x="540" y="310" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="564" y="322" fill="#64748b" font-size="9" text-anchor="middle">04</text>
+  <rect x="594" y="310" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="618" y="322" fill="#059669" font-size="9" text-anchor="middle">05</text>
+  <rect x="378" y="334" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="402" y="346" fill="#059669" font-size="9" text-anchor="middle">06</text>
+  <rect x="432" y="334" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="456" y="346" fill="#059669" font-size="9" text-anchor="middle">07</text>
+  <rect x="486" y="334" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="510" y="346" fill="#059669" font-size="9" text-anchor="middle">08</text>
+  <rect x="540" y="334" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="564" y="346" fill="#059669" font-size="9" text-anchor="middle">09</text>
+  <rect x="594" y="334" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="618" y="346" fill="#059669" font-size="9" text-anchor="middle">10</text>
+  <rect x="378" y="358" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="402" y="370" fill="#059669" font-size="9" text-anchor="middle">11</text>
+  <rect x="432" y="358" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="456" y="370" fill="#059669" font-size="9" text-anchor="middle">12</text>
+  <rect x="486" y="358" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="510" y="370" fill="#059669" font-size="9" text-anchor="middle">13</text>
+  <rect x="540" y="358" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="564" y="370" fill="#059669" font-size="9" text-anchor="middle">14</text>
+  <rect x="594" y="358" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="618" y="370" fill="#059669" font-size="9" text-anchor="middle">15</text>
+  <rect x="378" y="382" width="48" height="18" rx="3" fill="#ffffff" stroke="#059669" stroke-width="1"/>
+  <text x="402" y="394" fill="#059669" font-size="9" text-anchor="middle">16</text>
+
+  <text x="378" y="416" fill="#059669" font-size="10" font-weight="700">Status: done (15 cats TS)</text>
+  <rect x="520" y="406" width="48" height="12" rx="3" fill="#059669"/>
+  <text x="544" y="415" fill="#ffffff" font-size="8" text-anchor="middle">100%</text>
+  <text x="378" y="438" fill="#475569" font-size="9">cat04 Go: done</text>
+  <rect x="432" y="430" width="30" height="10" rx="2" fill="#7c3aed"/>
+  <text x="447" y="438" fill="#ffffff" font-size="7" text-anchor="middle">Go</text>
+
+  <!-- Wave 3 — right col -->
+  <rect x="690" y="80" width="310" height="430" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="708" y="108" fill="#64748b" font-size="12" font-weight="700">WAVE 3 — Hybrid (future)</text>
+  <text x="708" y="124" fill="#94a3b8" font-size="10">native + n8n best-of-breed</text>
+  <line x1="690" y1="132" x2="1000" y2="132" stroke="#e2e8f0" stroke-width="1"/>
+
+  <text x="708" y="158" fill="#94a3b8" font-size="10.5">Native workers for</text>
+  <text x="708" y="174" fill="#94a3b8" font-size="10.5">high-throughput pipelines</text>
+
+  <text x="708" y="200" fill="#94a3b8" font-size="10.5">n8n for visual workflow</text>
+  <text x="708" y="216" fill="#94a3b8" font-size="10.5">orchestration + non-tech ops</text>
+
+  <text x="708" y="242" fill="#94a3b8" font-size="10.5">Shared BullMQ / asynq</text>
+  <text x="708" y="258" fill="#94a3b8" font-size="10.5">Redis transport layer</text>
+
+  <line x1="690" y1="272" x2="1000" y2="272" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Future cats dashed -->
+  <text x="708" y="292" fill="#94a3b8" font-size="9" font-weight="700">CATS</text>
+  <rect x="708" y="298" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="732" y="310" fill="#94a3b8" font-size="9" text-anchor="middle">01</text>
+  <rect x="762" y="298" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="786" y="310" fill="#94a3b8" font-size="9" text-anchor="middle">02</text>
+  <rect x="816" y="298" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="840" y="310" fill="#94a3b8" font-size="9" text-anchor="middle">03</text>
+  <rect x="870" y="298" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="894" y="310" fill="#94a3b8" font-size="9" text-anchor="middle">04</text>
+  <rect x="924" y="298" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="948" y="310" fill="#94a3b8" font-size="9" text-anchor="middle">05</text>
+  <rect x="708" y="322" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="732" y="334" fill="#94a3b8" font-size="9" text-anchor="middle">06</text>
+  <rect x="762" y="322" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="786" y="334" fill="#94a3b8" font-size="9" text-anchor="middle">07</text>
+  <rect x="816" y="322" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="840" y="334" fill="#94a3b8" font-size="9" text-anchor="middle">08</text>
+  <rect x="870" y="322" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="894" y="334" fill="#94a3b8" font-size="9" text-anchor="middle">09</text>
+  <rect x="924" y="322" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="948" y="334" fill="#94a3b8" font-size="9" text-anchor="middle">10</text>
+  <rect x="708" y="346" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="732" y="358" fill="#94a3b8" font-size="9" text-anchor="middle">11</text>
+  <rect x="762" y="346" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="786" y="358" fill="#94a3b8" font-size="9" text-anchor="middle">12</text>
+  <rect x="816" y="346" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="840" y="358" fill="#94a3b8" font-size="9" text-anchor="middle">13</text>
+  <rect x="870" y="346" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="894" y="358" fill="#94a3b8" font-size="9" text-anchor="middle">14</text>
+  <rect x="924" y="346" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="948" y="358" fill="#94a3b8" font-size="9" text-anchor="middle">15</text>
+  <rect x="708" y="370" width="48" height="18" rx="3" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 2"/>
+  <text x="732" y="382" fill="#94a3b8" font-size="9" text-anchor="middle">16</text>
+
+  <text x="708" y="410" fill="#94a3b8" font-size="10" font-weight="700">Status: future</text>
+  <rect x="792" y="400" width="60" height="12" rx="3" fill="#e2e8f0"/>
+  <text x="822" y="409" fill="#64748b" font-size="8" text-anchor="middle">TBD</text>
+
+  <!-- Arrows between waves -->
+  <line x1="340" y1="280" x2="360" y2="280" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="350" y="270" fill="#64748b" font-size="8" text-anchor="middle">refactor</text>
+  <line x1="670" y1="280" x2="690" y2="280" stroke="#475569" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="680" y="270" fill="#64748b" font-size="8" text-anchor="middle">extend</text>
+
+  <!-- Footer -->
+  <text x="550" y="598" fill="#64748b" font-size="10.5" text-anchor="middle">544 файла · 16 категорий · 3 волны: n8n → TS/Go → hybrid</text>
+  <text x="550" y="612" fill="#94a3b8" font-size="9" text-anchor="middle">prior: — · next: 002 · standalone</text>
+</svg>

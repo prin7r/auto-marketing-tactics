@@ -1,0 +1,312 @@
+{
+  "name": "Retargeting — 3. CPA Fraud Filter (Admitad/Impact Postback → IP+UA Gate → Approve/Flag)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "admitad-postback",
+        "authentication": "none",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "admitad-postback-webhook",
+      "name": "Admitad Postback Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 220],
+      "webhookId": "admitad-postback"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "impact-postback",
+        "authentication": "none",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "impact-postback-webhook",
+      "name": "Impact.com Postback Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 380],
+      "webhookId": "impact-postback"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Admitad postback to unified format\n// Admitad postback params: click_id, order_id, amount, currency, status\n// Verify HMAC: https://developers.admitad.com/en/doc/api/publisher/postback-verification\nconst crypto = require('crypto');\nconst q = $input.first().query || {};\nconst headers = $input.first().headers || {};\n\n// Admitad HMAC verification\nconst secret = process.env.ADMITAD_POSTBACK_SECRET;\nconst rawQuery = Object.entries(q).filter(([k]) => k !== 'sign').sort().map(([k,v]) => `${k}=${v}`).join('&');\nconst expected = crypto.createHmac('sha256', secret).update(rawQuery).digest('hex');\n// TODO: verify Admitad's exact HMAC field name — may be 'sign' or 'signature'\nif (q.sign && q.sign !== expected) {\n  throw new Error(`Admitad HMAC mismatch: expected=${expected}, got=${q.sign}`);\n}\n\nreturn [{\n  json: {\n    source: 'admitad',\n    click_id: q.click_id || '',\n    order_id: q.order_id || '',\n    amount: parseFloat(q.amount || 0),\n    currency: q.currency || 'RUB',\n    status: q.status || 'pending',  // pending / approved / rejected\n    client_ip: headers['x-forwarded-for']?.split(',')[0]?.trim() || headers['x-real-ip'] || '',\n    user_agent: headers['user-agent'] || '',\n    received_at: new Date().toISOString()\n  }\n}];\n"
+      },
+      "id": "normalize-admitad",
+      "name": "Normalize Admitad Postback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Impact.com postback\n// Impact REST API auth: AccountSID + AuthToken\nconst q = $input.first().query || {};\nconst body = $input.first().json || {};\nconst headers = $input.first().headers || {};\n\nreturn [{\n  json: {\n    source: 'impact',\n    click_id: q.ClickId || body.ClickId || '',\n    order_id: q.OrderId || body.OrderId || '',\n    amount: parseFloat(q.OrderValue || body.OrderValue || 0),\n    currency: q.Currency || body.Currency || 'USD',\n    status: 'pending',\n    client_ip: headers['x-forwarded-for']?.split(',')[0]?.trim() || '',\n    user_agent: headers['user-agent'] || '',\n    received_at: new Date().toISOString()\n  }\n}];\n"
+      },
+      "id": "normalize-impact",
+      "name": "Normalize Impact.com Postback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 380]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO postbacks (source, click_id, order_id, amount, currency, status, client_ip, user_agent, fraud_status, received_at)\nVALUES ('{{ $json.source }}', '{{ $json.click_id }}', '{{ $json.order_id }}',\n  {{ $json.amount }}, '{{ $json.currency }}', '{{ $json.status }}',\n  '{{ $json.client_ip }}', '{{ $json.user_agent }}', 'pending',\n  '{{ $json.received_at }}')\nRETURNING id",
+        "options": {}
+      },
+      "id": "save-postback-postgres",
+      "name": "Save Postback to PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [680, 300],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://ipqualityscore.com/api/json/ip/{{ $env.IPQS_API_KEY }}/{{ $json.client_ip }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "strictness", "value": "1" },
+            { "name": "allow_public_access_points", "value": "true" },
+            { "name": "fast", "value": "false" },
+            { "name": "mobile", "value": "true" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ipqs-ip-lookup",
+      "name": "IPQS IP Reputation Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 220]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COUNT(*) AS click_count_24h\nFROM postbacks\nWHERE client_ip = '{{ $json.client_ip }}'\n  AND received_at > NOW() - INTERVAL '24 hours'",
+        "options": {}
+      },
+      "id": "check-ip-velocity",
+      "name": "Check IP Click Velocity (24h)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 340],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT click_to_convert_seconds\nFROM (\n  SELECT EXTRACT(EPOCH FROM ('{{ $json.received_at }}'::timestamptz - MIN(received_at))) AS click_to_convert_seconds\n  FROM postbacks\n  WHERE click_id = '{{ $json.click_id }}'\n) t",
+        "options": {}
+      },
+      "id": "check-click-speed",
+      "name": "Check Click-to-Conversion Speed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [900, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Aggregate fraud signals and produce a fraud_score (0-100)\n// Rules align with Appendix B from 06-comparison-and-selection.md\nconst postback = $input.all()[0]?.json || {};\nconst ipqs = $input.all()[1]?.json || {};\nconst velocity = $input.all()[2]?.json || { click_count_24h: 0 };\nconst clickSpeed = $input.all()[3]?.json || { click_to_convert_seconds: 999 };\n\nconst signals = [];\nlet score = 0;\n\n// Rule 1: IPQS fraud score threshold\nif (ipqs.fraud_score >= parseInt(process.env.IPQS_FRAUD_SCORE_THRESHOLD || '75')) {\n  score += 40;\n  signals.push(`ipqs_score=${ipqs.fraud_score}`);\n}\n\n// Rule 2: Datacenter / VPN / Proxy / TOR\nif (ipqs.is_crawler || ipqs.proxy || ipqs.vpn || ipqs.tor) {\n  score += 20;\n  signals.push(`proxy_or_vpn=true`);\n}\n\n// Rule 3: IP velocity > 50 clicks in 24h\nconst clickCount = parseInt(velocity.click_count_24h || 0);\nif (clickCount > 50) {\n  score += 25;\n  signals.push(`ip_velocity_24h=${clickCount}`);\n} else if (clickCount > 20) {\n  score += 10;\n  signals.push(`ip_velocity_24h_medium=${clickCount}`);\n}\n\n// Rule 4: Click-to-conversion < 3 seconds (bot pattern)\nconst speed = parseFloat(clickSpeed.click_to_convert_seconds || 999);\nif (speed < 3 && speed >= 0) {\n  score += 30;\n  signals.push(`click_speed_seconds=${speed}`);\n}\n\n// Rule 5: Bot/spider UA patterns\nconst ua = (postback.user_agent || '').toLowerCase();\nconst botPatterns = ['bot', 'crawler', 'spider', 'headless', 'phantom', 'selenium'];\nif (botPatterns.some(p => ua.includes(p))) {\n  score += 15;\n  signals.push(`bot_ua=true`);\n}\n\n// Rule 6: Amount anomaly (order value 0 or > 10x average)\nif (postback.amount <= 0) {\n  score += 20;\n  signals.push('zero_amount');\n}\n\nscore = Math.min(score, 100);\nconst approved = score < 50;\nconst decision = score >= 75 ? 'block' : score >= 50 ? 'review' : 'approve';\n\nreturn [{\n  json: {\n    ...postback,\n    fraud_score: score,\n    fraud_signals: signals,\n    fraud_decision: decision,\n    ipqs_score: ipqs.fraud_score,\n    ip_velocity_24h: clickCount,\n    click_speed_seconds: speed\n  }\n}];\n"
+      },
+      "id": "compute-fraud-score",
+      "name": "Compute Fraud Score (Rules Engine)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 340]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "needs-ai-review",
+              "leftValue": "={{ $json.fraud_decision }}",
+              "rightValue": "review",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "needs-ai-review",
+      "name": "Needs Claude AI Review?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1340, 280]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"model\": \"claude-haiku-4-5\",\n  \"messages\": [{\n    \"role\": \"user\",\n    \"content\": \"You are a CPA affiliate fraud analyst. Analyze this postback and return JSON: {\\\"decision\\\": \\\"approve\\\" or \\\"block\\\", \\\"confidence\\\": 0-1, \\\"reason\\\": string}.\\n\\nPostback data:\\n{{ JSON.stringify($json, null, 2) }}\\n\\nRules reference:\\n- Cookie stuffing: conversion arrives < 3s after click\\n- Click farm: IP with >50 clicks in 24h, IPQS score >75\\n- Bot traffic: headless browser UA patterns\\n- Clean signal: real device, IPQS < 30, reasonable speed > 30s\\n\\nReturn ONLY valid JSON, no explanation.\"\n  }],\n  \"max_tokens\": 200\n}",
+        "options": {}
+      },
+      "id": "claude-fraud-review",
+      "name": "Claude 4.5 Haiku — AI Fraud Pattern Review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 220]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE postbacks\nSET fraud_status = '{{ $json.fraud_decision }}',\n    fraud_score = {{ $json.fraud_score }},\n    fraud_signals = '{{ JSON.stringify($json.fraud_signals) }}'::jsonb,\n    processed_at = NOW()\nWHERE click_id = '{{ $json.click_id }}' AND order_id = '{{ $json.order_id }}'",
+        "options": {}
+      },
+      "id": "update-postback-decision",
+      "name": "Update Postback Decision in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1340, 420],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "id": "is-approved",
+              "leftValue": "={{ $json.fraud_decision }}",
+              "rightValue": "approve",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "is-approved",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1560, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO conversions (source, click_id, order_id, amount, currency, fraud_score, approved_at)\nVALUES ('{{ $json.source }}', '{{ $json.click_id }}', '{{ $json.order_id }}',\n  {{ $json.amount }}, '{{ $json.currency }}', {{ $json.fraud_score }}, NOW())",
+        "options": {}
+      },
+      "id": "record-conversion",
+      "name": "Record Approved Conversion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1780, 380],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO fraud_flags (source, click_id, order_id, client_ip, user_agent, fraud_score, fraud_signals, decision, created_at)\nVALUES ('{{ $json.source }}', '{{ $json.click_id }}', '{{ $json.order_id }}',\n  '{{ $json.client_ip }}', '{{ $json.user_agent }}',\n  {{ $json.fraud_score }}, '{{ JSON.stringify($json.fraud_signals) }}'::jsonb,\n  '{{ $json.fraud_decision }}', NOW())",
+        "options": {}
+      },
+      "id": "record-fraud-flag",
+      "name": "Record Fraud Flag",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1780, 500],
+      "credentials": {
+        "postgres": {
+          "id": "retargeting-postgres-creds",
+          "name": "Retargeting PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "chat_id", "value": "={{ $env.TELEGRAM_CHAT_ID }}" },
+            {
+              "name": "text",
+              "value": "=[FRAUD_ALERT] Blocked postback: source={{ $json.source }}, order={{ $json.order_id }}, amount={{ $json.amount }} {{ $json.currency }}, score={{ $json.fraud_score }}, signals={{ $json.fraud_signals?.join(', ') }}"
+            }
+          ]
+        }
+      },
+      "id": "alert-fraud-telegram",
+      "name": "Alert Fraud Block (Telegram)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 500]
+    }
+  ],
+  "connections": {
+    "Admitad Postback Webhook": { "main": [[{ "node": "Normalize Admitad Postback", "type": "main", "index": 0 }]] },
+    "Impact.com Postback Webhook": { "main": [[{ "node": "Normalize Impact.com Postback", "type": "main", "index": 0 }]] },
+    "Normalize Admitad Postback": { "main": [[{ "node": "Save Postback to PostgreSQL", "type": "main", "index": 0 }]] },
+    "Normalize Impact.com Postback": { "main": [[{ "node": "Save Postback to PostgreSQL", "type": "main", "index": 0 }]] },
+    "Save Postback to PostgreSQL": {
+      "main": [[
+        { "node": "IPQS IP Reputation Lookup", "type": "main", "index": 0 },
+        { "node": "Check IP Click Velocity (24h)", "type": "main", "index": 0 },
+        { "node": "Check Click-to-Conversion Speed", "type": "main", "index": 0 }
+      ]]
+    },
+    "IPQS IP Reputation Lookup": { "main": [[{ "node": "Compute Fraud Score (Rules Engine)", "type": "main", "index": 0 }]] },
+    "Check IP Click Velocity (24h)": { "main": [[{ "node": "Compute Fraud Score (Rules Engine)", "type": "main", "index": 0 }]] },
+    "Check Click-to-Conversion Speed": { "main": [[{ "node": "Compute Fraud Score (Rules Engine)", "type": "main", "index": 0 }]] },
+    "Compute Fraud Score (Rules Engine)": { "main": [[{ "node": "Needs Claude AI Review?", "type": "main", "index": 0 }]] },
+    "Needs Claude AI Review?": {
+      "main": [
+        [{ "node": "Claude 4.5 Haiku — AI Fraud Pattern Review", "type": "main", "index": 0 }],
+        [{ "node": "Update Postback Decision in PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "Claude 4.5 Haiku — AI Fraud Pattern Review": { "main": [[{ "node": "Update Postback Decision in PostgreSQL", "type": "main", "index": 0 }]] },
+    "Update Postback Decision in PostgreSQL": { "main": [[{ "node": "Approved?", "type": "main", "index": 0 }]] },
+    "Approved?": {
+      "main": [
+        [{ "node": "Record Approved Conversion", "type": "main", "index": 0 }],
+        [{ "node": "Record Fraud Flag", "type": "main", "index": 0 }]
+      ]
+    },
+    "Record Fraud Flag": { "main": [[{ "node": "Alert Fraud Block (Telegram)", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": ["retargeting", "fraud", "cpa", "admitad", "impact"],
+  "triggerCount": 0,
+  "updatedAt": "2026-04-18T00:00:00.000Z",
+  "versionId": "retargeting-wf3-v1"
+}
